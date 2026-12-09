@@ -196,9 +196,11 @@ def verificar_acceso(request: Request, clave: str | None) -> dict | None:
 # Sello visual propio de la app (con QR de contenido verdadero)
 # ---------------------------------------------------------------------------
 
-ANCHO_SELLO = 250  # en puntos (1/72 de pulgada)
-ALTO_SELLO = 100
-PX_POR_PUNTO = 6  # resolución de la imagen del sello (nítida al imprimir)
+# Tamaños del sello (ancho en puntos; 72 puntos = 1 pulgada). El alto sale de la proporción.
+ANCHOS_SELLO = {"pequeno": 130, "mediano": 180, "grande": 250}
+PROPORCION_SELLO = 2.8  # ancho / alto
+# La imagen del sello se dibuja siempre a esta resolución (nítida al imprimir)
+ANCHO_PX, ALTO_PX = 1400, 500
 
 CARPETA_FUENTES = Path(__file__).with_name("fuentes")
 FUENTE_NORMAL = CARPETA_FUENTES / "DejaVuSansMono.ttf"
@@ -223,7 +225,7 @@ def _partir_en_lineas(texto: str, fuente, ancho_max: int, dibujo) -> list[str]:
 def _imagen_sello(contenido_qr: str, titulo: str, firmante: str, detalle: str) -> Image.Image:
     """Dibuja el sello: QR a la izquierda; a la derecha el título, el nombre
     en negrita grande y el lugar con la fecha. Fondo transparente."""
-    ancho, alto = ANCHO_SELLO * PX_POR_PUNTO, ALTO_SELLO * PX_POR_PUNTO
+    ancho, alto = ANCHO_PX, ALTO_PX
     imagen = Image.new("LA", (ancho, alto), (255, 0))
     dibujo = ImageDraw.Draw(imagen)
 
@@ -257,6 +259,8 @@ def _imagen_sello(contenido_qr: str, titulo: str, firmante: str, detalle: str) -
         dibujo.text((x, y), texto, font=fuente, fill=(0, 255))
         y += int(fuente.size * 1.15)
     return imagen
+
+
 MARGEN = 36
 POSICIONES = {
     "inferior-derecha", "inferior-izquierda", "superior-derecha", "superior-izquierda",
@@ -312,23 +316,33 @@ def _es_firma_simple(firmador: signers.SimpleSigner) -> bool:
     return cert.self_signed in ("yes", "maybe") or MARCA_FIRMA_SIMPLE in organizacion
 
 
-def _caja_sello(writer: IncrementalPdfFileWriter, indice_pagina: int, posicion: str):
+def _caja_sello(
+    writer: IncrementalPdfFileWriter,
+    indice_pagina: int,
+    posicion: str,
+    ancho: float,
+    x: float | None = None,
+    y: float | None = None,
+):
+    """Rectángulo del sello en la página. Si llegan x, y (esquina inferior
+    izquierda, elegida con el mouse) se usan; si no, se usa la posición fija.
+    Siempre se mantiene dentro de la página."""
     page_ref = writer.find_page_for_modification(indice_pagina)[0]
     pagina = page_ref.get_object()
     try:
         x0, y0, x1, y1 = [float(v) for v in pagina["/MediaBox"]]
     except KeyError:
         x0, y0, x1, y1 = 0.0, 0.0, 612.0, 792.0  # tamaño carta por defecto
+    alto = ancho / PROPORCION_SELLO
 
-    if "derecha" in posicion:
-        izq = x1 - MARGEN - ANCHO_SELLO
+    if x is not None and y is not None:
+        izq, abajo = x, y
     else:
-        izq = x0 + MARGEN
-    if "inferior" in posicion:
-        abajo = y0 + MARGEN
-    else:
-        abajo = y1 - MARGEN - ALTO_SELLO
-    return (int(izq), int(abajo), int(izq + ANCHO_SELLO), int(abajo + ALTO_SELLO))
+        izq = x1 - MARGEN - ancho if "derecha" in posicion else x0 + MARGEN
+        abajo = y0 + MARGEN if "inferior" in posicion else y1 - MARGEN - alto
+    izq = min(max(izq, x0), x1 - ancho)
+    abajo = min(max(abajo, y0), y1 - alto)
+    return (round(izq, 2), round(abajo, 2), round(izq + ancho, 2), round(abajo + alto, 2))
 
 
 # ---------------------------------------------------------------------------
@@ -397,6 +411,9 @@ def firmar_pdf(
     certificado: bytes | None = None,
     contrasena: str = "",
     firmante_registrado: dict | None = None,
+    ancho: float = ANCHOS_SELLO["pequeno"],
+    x: float | None = None,
+    y: float | None = None,
 ) -> tuple[bytes, str, bool]:
     """Firma el PDF en memoria y devuelve
     (pdf_firmado, nombre_del_firmante, es_firma_simple)."""
@@ -469,7 +486,7 @@ def firmar_pdf(
         sig_field_spec=fields.SigFieldSpec(
             sig_field_name=nombre_campo,
             on_page=indice,
-            box=_caja_sello(writer, indice, posicion),
+            box=_caja_sello(writer, indice, posicion, ancho, x, y),
         ),
     )
 
@@ -529,6 +546,9 @@ async def firmar(
     posicion: str = Form("inferior-derecha"),
     lugar: str = Form(""),
     razon: str = Form(""),
+    tamano: str = Form("pequeno"),
+    x: float | None = Form(None),
+    y: float | None = Form(None),
     x_clave_acceso: str | None = Header(default=None),
 ):
     firmante_registrado = verificar_acceso(request, x_clave_acceso)
@@ -537,6 +557,8 @@ async def firmar(
 
     if posicion not in POSICIONES:
         raise HTTPException(400, "Posición del sello no válida.")
+    if tamano not in ANCHOS_SELLO:
+        raise HTTPException(400, "Tamaño del sello no válido.")
 
     datos_pdf = await _leer_limitado(pdf, MAX_PDF_BYTES, "PDF")
     if b"%PDF-" not in datos_pdf[:1024]:
@@ -550,7 +572,7 @@ async def firmar(
     try:
         pdf_firmado, firmante, simple = await run_in_threadpool(
             firmar_pdf, datos_pdf, nombre_doc, pagina, posicion, lugar, razon,
-            datos_cert, contrasena, firmante_registrado,
+            datos_cert, contrasena, firmante_registrado, ANCHOS_SELLO[tamano], x, y,
         )
     except HTTPException:
         raise
