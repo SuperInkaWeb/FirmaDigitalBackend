@@ -4,3 +4,4 @@ python-multipart==0.0.34
 pyHanko==0.38.2
 qrcode[pil]==8.2
 tzdata
+cryptography==51.0.1
