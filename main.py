@@ -240,16 +240,21 @@ def _imagen_sello(contenido_qr: str, titulo: str, firmante: str, detalle: str) -
     # Texto
     x = lado_qr + int(alto * 0.06)
     ancho_texto = ancho - x
-    for tam_nombre in range(int(alto * 0.20), int(alto * 0.09), -2):
+    # Proporciones parecidas a los sellos con QR más comunes: el nombre ocupa
+    # cerca de 1/5 del alto y el texto pequeño es la mitad del nombre.
+    def interlineado(fuente) -> int:
+        return int(fuente.size * (1.1 if fuente is f_nombre else 1.35))
+
+    for tam_nombre in range(int(alto * 0.21), int(alto * 0.08), -2):
         f_nombre = ImageFont.truetype(str(FUENTE_NEGRITA), tam_nombre)
-        f_normal = ImageFont.truetype(str(FUENTE_NORMAL), int(tam_nombre * 0.62))
+        f_normal = ImageFont.truetype(str(FUENTE_NORMAL), int(tam_nombre * 0.49))
         lineas_nombre = _partir_en_lineas(firmante, f_nombre, ancho_texto, dibujo)
         bloques = (
             [(t, f_normal) for t in titulo.split("\n")]
             + [(t, f_nombre) for t in lineas_nombre]
             + [(t, f_normal) for t in _partir_en_lineas(detalle, f_normal, ancho_texto, dibujo)]
         )
-        alto_total = sum(int(f.size * 1.15) for _, f in bloques)
+        alto_total = sum(interlineado(f) for _, f in bloques)
         cabe = all(dibujo.textlength(t, font=f) <= ancho_texto for t, f in bloques)
         if cabe and alto_total <= alto and len(lineas_nombre) <= 3:
             break
@@ -257,7 +262,7 @@ def _imagen_sello(contenido_qr: str, titulo: str, firmante: str, detalle: str) -
     y = (alto - alto_total) // 2
     for texto, fuente in bloques:
         dibujo.text((x, y), texto, font=fuente, fill=(0, 255))
-        y += int(fuente.size * 1.15)
+        y += interlineado(fuente)
     return imagen
 
 
@@ -534,6 +539,31 @@ def verificar(request: Request, x_clave_acceso: str | None = Header(default=None
             "lugar": firmante["lugar"],
         }
     return {"acceso": True, "firmante": datos}
+
+
+@app.post("/vista-sello")
+def vista_sello(
+    request: Request,
+    lugar: str = Form(""),
+    x_clave_acceso: str | None = Header(default=None),
+):
+    """Imagen PNG del sello tal como saldrá (con un QR de muestra), para la
+    vista previa donde se arrastra la firma."""
+    firmante = verificar_acceso(request, x_clave_acceso)
+    lugar = _texto_seguro(lugar, 60)
+    fecha = datetime.now(ZONA_HORARIA).strftime("%Y-%m-%d %H:%M")
+    if firmante:
+        titulo, nombre = "Firmado electrónicamente por:", firmante["nombre"]
+    else:
+        titulo, nombre = "Firmado digitalmente por:", "NOMBRE DEL CERTIFICADO"
+    imagen = _imagen_sello(
+        "Vista previa - Firma App", titulo, nombre,
+        f"{lugar}, {fecha}" if lugar else f"Fecha: {fecha}",
+    )
+    salida = io.BytesIO()
+    imagen.save(salida, format="PNG", optimize=True)
+    return Response(content=salida.getvalue(), media_type="image/png",
+                    headers={"Cache-Control": "no-store"})
 
 
 @app.post("/firmar")
