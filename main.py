@@ -1,8 +1,14 @@
 """
 Firma App - backend.
 
-Aplica la firma digital de un certificado real (.p12 / .pfx) que sube la
-persona que firma. La validez viene del certificado, no de esta app.
+Dos formas de firmar un PDF:
+
+1. Con certificado digital real (.p12 / .pfx) que sube quien firma.
+   La validez viene del certificado (entidad certificadora acreditada).
+2. Firma simple NO acreditada, para firmantes registrados por el
+   administrador (variable FIRMANTES). Cada firmante tiene su propia clave,
+   y su nombre queda fijo: nadie puede firmar a nombre de otra persona.
+   El sello y el QR dicen claramente que es una firma simple, no acreditada.
 
 Reglas de seguridad que cumple este archivo:
 - El certificado y su contraseña solo viven en memoria durante la firma.
@@ -12,30 +18,31 @@ Reglas de seguridad que cumple este archivo:
 - Todas las rutas (salvo /salud) piden una clave de acceso.
 """
 
+import hashlib
 import io
+import json
 import os
 import re
 import secrets
 import time
 import unicodedata
 import uuid
-from urllib.parse import quote
 from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
-
-from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.concurrency import run_in_threadpool
-from fastapi.exceptions import RequestValidationError
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import pkcs12
 from cryptography.x509.oid import NameOID
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response
 from pyhanko.pdf_utils import layout
 from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
 from pyhanko.sign import fields, signers
@@ -61,12 +68,36 @@ def _cargar_env(ruta: Path) -> None:
 
 _cargar_env(Path(__file__).with_name(".env"))
 
+# Clave general (administrador): solo permite firmar subiendo un certificado.
 CLAVE_ACCESO = os.environ.get("CLAVE_ACCESO", "")
 if len(CLAVE_ACCESO) < 8:
     raise RuntimeError(
         "Falta la variable CLAVE_ACCESO (mínimo 8 caracteres). "
         "Defínela en backend/.env o en el panel de Render."
     )
+
+
+def _cargar_firmantes() -> list[dict]:
+    """FIRMANTES es una lista JSON: [{"nombre", "identificacion", "clave_sha256"}].
+    Se guarda solo el hash (huella) de cada clave, nunca la clave."""
+    crudo = os.environ.get("FIRMANTES", "").strip()
+    if not crudo:
+        return []
+    try:
+        lista = json.loads(crudo)
+        return [
+            {
+                "nombre": str(f["nombre"]).strip().upper(),
+                "identificacion": str(f["identificacion"]).strip(),
+                "clave_sha256": str(f["clave_sha256"]).strip().lower(),
+            }
+            for f in lista
+        ]
+    except (ValueError, KeyError, TypeError):
+        raise RuntimeError("La variable FIRMANTES no tiene un formato JSON válido.")
+
+
+FIRMANTES = _cargar_firmantes()
 
 ORIGENES_PERMITIDOS = [
     o.strip()
@@ -93,7 +124,7 @@ VENTANA_FALLOS_SEG = 10 * 60
 
 app = FastAPI(
     title="Firma App",
-    version="1.0.0",
+    version="2.0.0",
     docs_url="/docs" if MOSTRAR_DOCS else None,
     redoc_url=None,
     openapi_url="/openapi.json" if MOSTRAR_DOCS else None,
@@ -133,7 +164,9 @@ def _ip_cliente(request: Request) -> str:
     return request.client.host if request.client else "desconocida"
 
 
-def verificar_acceso(request: Request, clave: str | None) -> None:
+def verificar_acceso(request: Request, clave: str | None) -> dict | None:
+    """Devuelve el firmante registrado dueño de la clave, o None si es la clave
+    general del administrador. Si la clave es incorrecta, lanza un error 401."""
     ip = _ip_cliente(request)
     ahora = time.monotonic()
     fallos = _fallos_por_ip[ip]
@@ -142,12 +175,18 @@ def verificar_acceso(request: Request, clave: str | None) -> None:
     if len(fallos) >= MAX_FALLOS:
         raise HTTPException(429, "Demasiados intentos. Espera 10 minutos.")
 
-    if not clave or not secrets.compare_digest(
-        clave.encode("utf-8"), CLAVE_ACCESO.encode("utf-8")
-    ):
-        fallos.append(ahora)
-        raise HTTPException(401, "Clave de acceso incorrecta.")
-    fallos.clear()
+    if clave:
+        if secrets.compare_digest(clave.encode("utf-8"), CLAVE_ACCESO.encode("utf-8")):
+            fallos.clear()
+            return None
+        huella = hashlib.sha256(clave.encode("utf-8")).hexdigest()
+        for firmante in FIRMANTES:
+            if secrets.compare_digest(huella, firmante["clave_sha256"]):
+                fallos.clear()
+                return firmante
+
+    fallos.append(ahora)
+    raise HTTPException(401, "Clave de acceso incorrecta.")
 
 
 # ---------------------------------------------------------------------------
@@ -171,14 +210,9 @@ class _EstiloSello(QRStampStyle):
 
 
 ESTILO_SELLO = _EstiloSello(
-    stamp_text=(
-        "%(titulo)s\n"
-        "%(firmante)s\n"
-        "%(detalle)s\n"
-        "Firma App - uso interno"
-    ),
-    border_width=1,
-    innsep=4,
+    stamp_text="%(titulo)s\n%(firmante)s\n%(detalle)s",
+    border_width=0,
+    innsep=2,
     inner_content_layout=layout.SimpleBoxLayoutRule(
         x_align=layout.AxisAlignment.ALIGN_MIN,
         y_align=layout.AxisAlignment.ALIGN_MID,
@@ -213,10 +247,13 @@ def _nombre_seguro(nombre: str | None) -> str:
     return base or "documento.pdf"
 
 
+def _sin_tildes(texto: str) -> str:
+    return unicodedata.normalize("NFKD", texto).encode("ascii", "ignore").decode("ascii")
+
+
 def _descarga(nombre_archivo: str) -> str:
     """Cabecera Content-Disposition que funciona con tildes, ñ y cualquier letra."""
-    ascii_ = unicodedata.normalize("NFKD", nombre_archivo).encode("ascii", "ignore").decode()
-    ascii_ = re.sub(r'[^\w.\- ]', "_", ascii_) or "archivo"
+    ascii_ = re.sub(r"[^\w.\- ]", "_", _sin_tildes(nombre_archivo)) or "archivo"
     return f"attachment; filename=\"{ascii_}\"; filename*=UTF-8''{quote(nombre_archivo)}"
 
 
@@ -260,30 +297,84 @@ def _caja_sello(writer: IncrementalPdfFileWriter, indice_pagina: int, posicion: 
 
 
 # ---------------------------------------------------------------------------
-# Firma
+# Certificados
 # ---------------------------------------------------------------------------
 
-def firmar_pdf(
-    pdf: bytes,
-    certificado: bytes,
-    contrasena: str,
-    nombre_documento: str,
-    pagina: int,
-    posicion: str,
-    lugar: str = "",
-) -> tuple[bytes, str, bool]:
-    """Firma el PDF en memoria y devuelve
-    (pdf_firmado, nombre_del_firmante, es_firma_simple)."""
-
-    # 1) Cargar el certificado (solo en memoria)
+def _cargar_certificado(certificado: bytes, contrasena: str) -> signers.SimpleSigner:
     try:
-        firmador = signers.SimpleSigner.load_pkcs12_data(
+        return signers.SimpleSigner.load_pkcs12_data(
             certificado, other_certs=[], passphrase=contrasena.encode("utf-8")
         )
     except ValueError:
         raise HTTPException(
             400, "No se pudo abrir el certificado. Revisa el archivo y la contraseña."
         )
+
+
+def _firmador_simple(nombre: str, identificacion: str) -> signers.SimpleSigner:
+    """Crea en memoria un certificado autofirmado para un firmante registrado.
+    Dura solo esta firma: no se guarda ni se entrega a nadie."""
+    clave = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    sujeto = x509.Name([
+        x509.NameAttribute(NameOID.COMMON_NAME, nombre),
+        x509.NameAttribute(NameOID.SERIAL_NUMBER, identificacion),
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, MARCA_FIRMA_SIMPLE),
+    ])
+    ahora = datetime.now(ZONA_HORARIA)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(sujeto)
+        .issuer_name(sujeto)
+        .public_key(clave.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(ahora - timedelta(minutes=5))
+        .not_valid_after(ahora + timedelta(days=1))
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True, content_commitment=True,
+                key_encipherment=False, data_encipherment=False, key_agreement=False,
+                key_cert_sign=False, crl_sign=False, encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .sign(clave, hashes.SHA256())
+    )
+    clave_temporal = secrets.token_urlsafe(16).encode("ascii")
+    p12 = pkcs12.serialize_key_and_certificates(
+        name=None, key=clave, cert=cert, cas=None,
+        encryption_algorithm=serialization.BestAvailableEncryption(clave_temporal),
+    )
+    return signers.SimpleSigner.load_pkcs12_data(p12, other_certs=[], passphrase=clave_temporal)
+
+
+# ---------------------------------------------------------------------------
+# Firma
+# ---------------------------------------------------------------------------
+
+def firmar_pdf(
+    pdf: bytes,
+    nombre_documento: str,
+    pagina: int,
+    posicion: str,
+    lugar: str,
+    razon: str,
+    certificado: bytes | None = None,
+    contrasena: str = "",
+    firmante_registrado: dict | None = None,
+) -> tuple[bytes, str, bool]:
+    """Firma el PDF en memoria y devuelve
+    (pdf_firmado, nombre_del_firmante, es_firma_simple)."""
+
+    # 1) Elegir con qué se firma: el certificado subido o la firma simple
+    if certificado:
+        firmador = _cargar_certificado(certificado, contrasena)
+    elif firmante_registrado:
+        firmador = _firmador_simple(
+            firmante_registrado["nombre"], firmante_registrado["identificacion"]
+        )
+    else:
+        raise HTTPException(400, "Sube tu certificado digital (.p12 o .pfx).")
 
     # 2) Comprobar que el certificado esté vigente
     ahora = datetime.now(ZONA_HORARIA)
@@ -312,29 +403,31 @@ def firmar_pdf(
         raise HTTPException(400, f"El PDF tiene {total_paginas} página(s); elige una página válida.")
 
     # 4) Preparar el sello visual y el QR (contenido verdadero)
-    fecha = ahora.strftime("%Y-%m-%d %H:%M:%S (GMT-5)")
     fecha_corta = ahora.strftime("%Y-%m-%d %H:%M")
-    detalle = f"Fecha: {fecha_corta}" + (f"\nLugar: {lugar}" if lugar else "")
-    lineas_qr = []
+    detalle = f"{lugar}, {fecha_corta}" if lugar else f"Fecha: {fecha_corta}"
     if simple:
-        titulo = "FIRMA SIMPLE - NO ACREDITADA\nFirmado por:"
-        lineas_qr.append("FIRMA SIMPLE NO ACREDITADA (no valida en FirmaEC)")
+        titulo = "FIRMA SIMPLE - NO ACREDITADA\nFirmado electronicamente por:"
+        tipo = "FIRMA SIMPLE NO ACREDITADA - no valida en FirmaEC"
     else:
         titulo = "Firmado digitalmente por:"
-    lineas_qr.append(f"Firmado por: {firmante}")
+        tipo = "FIRMA CON CERTIFICADO DIGITAL"
+
+    lineas_qr = [f"FIRMADO POR: {firmante}"]
     if identificacion:
         lineas_qr.append(f"ID: {identificacion}")
+    if razon:
+        lineas_qr.append(f"RAZON: {razon}")
     if lugar:
-        lineas_qr.append(f"Lugar: {lugar}")
-    lineas_qr.append(f"Fecha: {fecha}")
-    lineas_qr.append(f"Documento: {nombre_documento[:60]}")
-    lineas_qr.append("Firma App (uso interno)")
+        lineas_qr.append(f"LUGAR: {lugar}")
+    lineas_qr += [
+        f"FECHA: {ahora.isoformat(timespec='seconds')}",
+        f"DOC: {nombre_documento[:40]}",
+        tipo,
+        "Firma App",
+    ]
     # Sin tildes ni ñ en el QR: así lo lee cualquier celular o lector
-    contenido_qr = (
-        unicodedata.normalize("NFKD", "\n".join(lineas_qr))
-        .encode("ascii", "ignore")
-        .decode("ascii")
-    )
+    contenido_qr = _sin_tildes("\n".join(lineas_qr))
+
     nombre_campo = f"Firma-{uuid.uuid4().hex[:8]}"
     fields.append_signature_field(
         writer,
@@ -351,6 +444,7 @@ def firmar_pdf(
         md_algorithm="sha256",
         name=firmante,
         location=lugar or None,
+        reason=razon or None,
     )
     pdf_signer = signers.PdfSigner(metadatos, signer=firmador, stamp_style=ESTILO_SELLO)
     salida = io.BytesIO()
@@ -368,55 +462,6 @@ def firmar_pdf(
 
 
 # ---------------------------------------------------------------------------
-# Crear un certificado de firma simple (NO acreditado)
-# ---------------------------------------------------------------------------
-
-def crear_certificado_simple(
-    nombre: str, identificacion: str, correo: str, contrasena: str
-) -> bytes:
-    """Crea un certificado autofirmado (.p12) para quien no tiene uno acreditado.
-    Se genera en memoria y se entrega a la persona: el servidor no lo guarda."""
-    clave = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    atributos = [
-        x509.NameAttribute(NameOID.COMMON_NAME, nombre),
-        x509.NameAttribute(NameOID.SERIAL_NUMBER, identificacion),
-        x509.NameAttribute(NameOID.ORGANIZATION_NAME, MARCA_FIRMA_SIMPLE),
-    ]
-    if correo:
-        atributos.append(x509.NameAttribute(NameOID.EMAIL_ADDRESS, correo))
-    sujeto = x509.Name(atributos)
-    ahora = datetime.now(ZONA_HORARIA)
-    certificado = (
-        x509.CertificateBuilder()
-        .subject_name(sujeto)
-        .issuer_name(sujeto)
-        .public_key(clave.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(ahora - timedelta(minutes=5))
-        .not_valid_after(ahora + timedelta(days=365))
-        .add_extension(
-            x509.KeyUsage(
-                digital_signature=True, content_commitment=True,
-                key_encipherment=False, data_encipherment=False, key_agreement=False,
-                key_cert_sign=False, crl_sign=False, encipher_only=False,
-                decipher_only=False,
-            ),
-            critical=True,
-        )
-        .sign(clave, hashes.SHA256())
-    )
-    return pkcs12.serialize_key_and_certificates(
-        name=nombre.encode("utf-8"),
-        key=clave,
-        cert=certificado,
-        cas=None,
-        encryption_algorithm=serialization.BestAvailableEncryption(
-            contrasena.encode("utf-8")
-        ),
-    )
-
-
-# ---------------------------------------------------------------------------
 # Rutas
 # ---------------------------------------------------------------------------
 
@@ -427,23 +472,28 @@ def salud():
 
 @app.post("/verificar-acceso")
 def verificar(request: Request, x_clave_acceso: str | None = Header(default=None)):
-    verificar_acceso(request, x_clave_acceso)
-    return {"acceso": True}
+    firmante = verificar_acceso(request, x_clave_acceso)
+    datos = None
+    if firmante:
+        datos = {"nombre": firmante["nombre"], "identificacion": firmante["identificacion"]}
+    return {"acceso": True, "firmante": datos}
 
 
 @app.post("/firmar")
 async def firmar(
     request: Request,
     pdf: UploadFile = File(...),
-    certificado: UploadFile = File(...),
-    contrasena: str = Form(...),
+    certificado: UploadFile | None = File(None),
+    contrasena: str = Form(""),
     pagina: int = Form(0),
     posicion: str = Form("inferior-derecha"),
     lugar: str = Form(""),
+    razon: str = Form(""),
     x_clave_acceso: str | None = Header(default=None),
 ):
-    verificar_acceso(request, x_clave_acceso)
+    firmante_registrado = verificar_acceso(request, x_clave_acceso)
     lugar = _texto_seguro(lugar, 60)
+    razon = _texto_seguro(razon, 80)
 
     if posicion not in POSICIONES:
         raise HTTPException(400, "Posición del sello no válida.")
@@ -452,12 +502,15 @@ async def firmar(
     if b"%PDF-" not in datos_pdf[:1024]:
         raise HTTPException(400, "El archivo no es un PDF.")
 
-    datos_cert = await _leer_limitado(certificado, MAX_CERT_BYTES, "certificado")
+    datos_cert = None
+    if certificado is not None and certificado.filename:
+        datos_cert = await _leer_limitado(certificado, MAX_CERT_BYTES, "certificado")
     nombre_doc = _nombre_seguro(pdf.filename)
 
     try:
         pdf_firmado, firmante, simple = await run_in_threadpool(
-            firmar_pdf, datos_pdf, datos_cert, contrasena, nombre_doc, pagina, posicion, lugar
+            firmar_pdf, datos_pdf, nombre_doc, pagina, posicion, lugar, razon,
+            datos_cert, contrasena, firmante_registrado,
         )
     except HTTPException:
         raise
@@ -476,52 +529,6 @@ async def firmar(
             "Content-Disposition": _descarga(nombre_salida),
             "X-Firmante": quote(firmante),
             "X-Tipo-Firma": "simple" if simple else "certificado",
-            "Cache-Control": "no-store",
-        },
-    )
-
-
-@app.post("/crear-certificado")
-async def crear_certificado(
-    request: Request,
-    nombre: str = Form(...),
-    identificacion: str = Form(...),
-    correo: str = Form(""),
-    contrasena: str = Form(...),
-    acepto: bool = Form(False),
-    x_clave_acceso: str | None = Header(default=None),
-):
-    verificar_acceso(request, x_clave_acceso)
-
-    if not acepto:
-        raise HTTPException(400, "Debes aceptar la declaración para crear la firma.")
-    nombre = _texto_seguro(nombre, 100)
-    identificacion = _texto_seguro(identificacion, 30)
-    correo = _texto_seguro(correo, 100)
-    if len(nombre) < 5 or " " not in nombre:
-        raise HTTPException(400, "Escribe tu nombre completo (nombres y apellidos).")
-    if len(identificacion) < 5:
-        raise HTTPException(400, "Escribe tu número de cédula, DNI o pasaporte.")
-    if correo and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", correo):
-        raise HTTPException(400, "El correo no tiene un formato válido.")
-    if len(contrasena) < 8:
-        raise HTTPException(400, "La contraseña debe tener al menos 8 caracteres.")
-
-    try:
-        datos_p12 = await run_in_threadpool(
-            crear_certificado_simple, nombre.upper(), identificacion, correo, contrasena
-        )
-    except Exception:
-        raise HTTPException(500, "No se pudo crear la firma.")
-    finally:
-        del contrasena
-
-    nombre_archivo = re.sub(r"[^\w]+", "_", nombre).strip("_")[:50] + "_firma_simple.p12"
-    return Response(
-        content=datos_p12,
-        media_type="application/x-pkcs12",
-        headers={
-            "Content-Disposition": _descarga(nombre_archivo),
             "Cache-Control": "no-store",
         },
     )
