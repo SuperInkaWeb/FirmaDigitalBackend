@@ -407,7 +407,7 @@ def firmar_pdf(
     detalle = f"{lugar}, {fecha_corta}" if lugar else f"Fecha: {fecha_corta}"
     if simple:
         titulo = "Firmado electronicamente por:"
-        tipo = "TIPO: FIRMA ELECTRONICA SIMPLE"
+        tipo = "TIPO: FIRMA ELECTRONICA"
     else:
         titulo = "Firmado digitalmente por:"
         tipo = "TIPO: FIRMA CON CERTIFICADO DIGITAL"
