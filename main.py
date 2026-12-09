@@ -45,8 +45,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 import qrcode
 from PIL import Image, ImageDraw, ImageFont
-from pyhanko.pdf_utils import layout
-from pyhanko.pdf_utils.images import PdfImage
+from pyhanko.pdf_utils import content, layout
+from pyhanko.pdf_utils.font.opentype import GlyphAccumulatorFactory
+from pyhanko.pdf_utils.generic import pdf_name
 from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
 from pyhanko.sign import fields, signers
 from pyhanko.stamp.static import StaticStampStyle
@@ -269,6 +270,65 @@ def _imagen_sello(contenido_qr: str, titulo: str, firmante: str, detalle: str) -
     if len(lineas_nombre) > 1:
         escribir(lineas_nombre[1], Y_NOMBRE_2, f_nom)
     return imagen
+
+
+class SelloVectorial(content.PdfContent):
+    """El mismo sello, pero dentro del PDF como texto real (con la fuente
+    incrustada) y el QR como cuadritos vectoriales: así se ve negro intenso y
+    nítido con cualquier zoom, igual que los sellos de FirmaEC.
+    (La imagen de _imagen_sello solo se usa para la vista previa.)"""
+
+    def __init__(self, contenido_qr: str, titulo: str, firmante: str, detalle: str):
+        super().__init__(box=layout.BoxConstraints(width=ANCHO_BASE, height=ALTO_BASE))
+        self.datos = (contenido_qr, titulo, firmante, detalle)
+
+    def render(self) -> bytes:
+        contenido_qr, titulo, firmante, detalle = self.datos
+        ops = [b"q 0 g"]  # color negro puro
+
+        # QR de 36 x 36 puntos: un cuadradito por módulo
+        qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, border=0)
+        qr.add_data(contenido_qr)
+        qr.make()
+        matriz = qr.get_matrix()
+        lado = ALTO_BASE / len(matriz)
+        for fila, valores in enumerate(matriz):
+            y = ALTO_BASE - (fila + 1) * lado
+            col = 0
+            while col < len(valores):  # juntar módulos negros seguidos en un rectángulo
+                if valores[col]:
+                    inicio = col
+                    while col < len(valores) and valores[col]:
+                        col += 1
+                    ops.append(b"%.4f %.4f %.4f %.4f re" % (inicio * lado, y, (col - inicio) * lado, lado))
+                else:
+                    col += 1
+        ops.append(b"f")
+
+        # Texto con las fuentes incrustadas
+        normal = GlyphAccumulatorFactory(str(FUENTE_NORMAL)).create_font_engine(self.writer)
+        negrita = GlyphAccumulatorFactory(str(FUENTE_NEGRITA)).create_font_engine(self.writer)
+        self.set_resource(content.ResourceType.FONT, pdf_name("/F1"), normal.as_resource())
+        self.set_resource(content.ResourceType.FONT, pdf_name("/F2"), negrita.as_resource())
+
+        lineas_nombre = _partir_nombre(firmante)
+        lineas = [(normal, "/F1", TAM_PEQUENO, Y_LINEA_1, detalle),
+                  (normal, "/F1", TAM_PEQUENO, Y_LINEA_2, titulo),
+                  (negrita, "/F2", TAM_NOMBRE, Y_NOMBRE_1, lineas_nombre[0])]
+        if len(lineas_nombre) > 1:
+            lineas.append((negrita, "/F2", TAM_NOMBRE, Y_NOMBRE_2, lineas_nombre[1]))
+
+        # Si una línea no cabe, se achica todo el texto un poco
+        disponible = ANCHO_BASE - X_TEXTO - 0.5
+        mas_ancho = max(motor.shape(t).x_advance * tam for motor, _, tam, _, t in lineas)
+        factor = min(1.0, disponible / mas_ancho) if mas_ancho else 1.0
+
+        for motor, nombre, tam, y, texto in lineas:
+            motor.font_size = tam * factor  # el motor separa las letras según este tamaño
+            ops.append(b"BT %s %.3f Tf 1 0 0 1 %.2f %.2f Tm %s ET" % (
+                nombre.encode(), tam * factor, X_TEXTO, y, motor.shape(texto).graphics_ops))
+        ops.append(b"Q")
+        return b"\n".join(ops)
 
 
 MARGEN = 36
@@ -509,11 +569,12 @@ def firmar_pdf(
         reason=razon or None,
     )
     estilo = StaticStampStyle(
-        background=PdfImage(_imagen_sello(contenido_qr, titulo, firmante, detalle)),
+        background=SelloVectorial(contenido_qr, titulo, firmante, detalle),
         background_layout=layout.SimpleBoxLayoutRule(
             x_align=layout.AxisAlignment.ALIGN_MIN,
             y_align=layout.AxisAlignment.ALIGN_MID,
             margins=layout.Margins.uniform(0),
+            inner_content_scaling=layout.InnerScaling.STRETCH_TO_FIT,
         ),
         background_opacity=1.0,
         border_width=0,
