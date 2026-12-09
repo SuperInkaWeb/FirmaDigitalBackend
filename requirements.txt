@@ -5,3 +5,4 @@ pyHanko[opentype]==0.38.2
 qrcode[pil]==8.2
 tzdata
 cryptography==51.0.1
+psycopg[binary]==3.3.10

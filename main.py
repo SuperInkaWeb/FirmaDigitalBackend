@@ -49,8 +49,14 @@ from pyhanko.pdf_utils import content, layout
 from pyhanko.pdf_utils.font.opentype import GlyphAccumulatorFactory
 from pyhanko.pdf_utils.generic import pdf_name
 from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+from pyhanko.pdf_utils.reader import PdfFileReader
 from pyhanko.sign import fields, signers
+from pyhanko.sign.diff_analysis.policy_api import ModificationLevel
+from pyhanko.sign.validation.status import SignatureCoverageLevel
+from pyhanko.sign.validation import validate_pdf_signature
 from pyhanko.stamp.static import StaticStampStyle
+
+import registro
 
 
 # ---------------------------------------------------------------------------
@@ -109,6 +115,8 @@ ORIGENES_PERMITIDOS = [
     if o.strip()
 ]
 MOSTRAR_DOCS = os.environ.get("MOSTRAR_DOCS", "0") == "1"
+# Dirección pública del frontend: el QR apunta a URL_PUBLICA/verificar/<código>
+URL_PUBLICA = os.environ.get("URL_PUBLICA", "https://firma-digital-app.vercel.app").rstrip("/")
 
 MAX_PDF_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_CERT_BYTES = 100 * 1024  # 100 KB (un .p12 normal pesa 3-10 KB)
@@ -139,7 +147,7 @@ app.add_middleware(
     allow_origins=ORIGENES_PERMITIDOS,
     allow_methods=["GET", "POST"],
     allow_headers=["X-Clave-Acceso"],
-    expose_headers=["Content-Disposition", "X-Firmante", "X-Tipo-Firma"],
+    expose_headers=["Content-Disposition", "X-Firmante", "X-Tipo-Firma", "X-Codigo-Verificacion"],
 )
 
 
@@ -191,6 +199,23 @@ def verificar_acceso(request: Request, clave: str | None) -> dict | None:
 
     fallos.append(ahora)
     raise HTTPException(401, "Clave de acceso incorrecta.")
+
+
+# Las rutas públicas de verificación no piden clave, pero tienen un límite
+# de consultas por IP para que nadie sature el servidor.
+MAX_CONSULTAS = 40
+_consultas_por_ip: dict[str, deque] = defaultdict(deque)
+
+
+def limitar_consultas(request: Request) -> None:
+    ip = _ip_cliente(request)
+    ahora = time.monotonic()
+    consultas = _consultas_por_ip[ip]
+    while consultas and ahora - consultas[0] > VENTANA_FALLOS_SEG:
+        consultas.popleft()
+    if len(consultas) >= MAX_CONSULTAS:
+        raise HTTPException(429, "Demasiadas consultas. Espera unos minutos.")
+    consultas.append(ahora)
 
 
 # ---------------------------------------------------------------------------
@@ -484,9 +509,10 @@ def firmar_pdf(
     ancho: float = ANCHOS_SELLO["pequeno"],
     x: float | None = None,
     y: float | None = None,
-) -> tuple[bytes, str, bool]:
-    """Firma el PDF en memoria y devuelve
-    (pdf_firmado, nombre_del_firmante, es_firma_simple)."""
+    codigo: str | None = None,
+) -> tuple[bytes, dict]:
+    """Firma el PDF en memoria y devuelve (pdf_firmado, datos_de_la_firma).
+    Si llega un código de verificación, el QR incluye el enlace para comprobarla."""
 
     # 1) Elegir con qué se firma: el certificado subido o la firma simple
     if certificado:
@@ -545,8 +571,11 @@ def firmar_pdf(
         f"FECHA: {ahora.isoformat(timespec='seconds')}",
         f"DOC: {nombre_documento[:40]}",
         tipo,
-        "Firma App",
     ]
+    if codigo:
+        lineas_qr.append(f"VERIFICAR: {URL_PUBLICA}/verificar/{codigo}")
+    else:
+        lineas_qr.append("Firma App")
     # Sin tildes ni ñ en el QR: así lo lee cualquier celular o lector
     contenido_qr = _sin_tildes("\n".join(lineas_qr))
 
@@ -582,7 +611,76 @@ def firmar_pdf(
     pdf_signer = signers.PdfSigner(metadatos, signer=firmador, stamp_style=estilo)
     salida = io.BytesIO()
     pdf_signer.sign_pdf(writer, output=salida)
-    return salida.getvalue(), firmante, simple
+    datos = {
+        "firmante": firmante,
+        "identificacion": identificacion,
+        "tipo": "simple" if simple else "certificado",
+        "documento": nombre_documento,
+        "lugar": lugar,
+        "razon": razon,
+        "fecha": ahora.isoformat(timespec="seconds"),
+    }
+    return salida.getvalue(), datos
+
+
+# ---------------------------------------------------------------------------
+# Verificación de un PDF firmado (lo usa cualquier persona, sin clave)
+# ---------------------------------------------------------------------------
+
+def _huella(datos: bytes) -> str:
+    return hashlib.sha256(datos).hexdigest()
+
+
+def analizar_pdf(datos: bytes) -> list[dict]:
+    """Revisa cada firma del PDF: si la parte firmada sigue intacta, si se
+    hicieron cambios después y si la firma está en el registro de Firma App."""
+    try:
+        lector = PdfFileReader(io.BytesIO(datos), strict=False)
+        firmas = lector.embedded_signatures
+    except Exception:
+        raise HTTPException(400, "El archivo no es un PDF válido o está dañado.")
+
+    resultados = []
+    for firma in firmas:
+        resultado = {"firmante": "", "fecha": None, "estado": "modificado",
+                     "detalle": "", "registro": None}
+        try:
+            cert = firma.signer_cert
+            resultado["firmante"] = cert.subject.native.get("common_name") or cert.subject.human_friendly
+            estado = validate_pdf_signature(firma)
+        except Exception:
+            resultado["detalle"] = "La firma está dañada o no se puede leer."
+            resultados.append(resultado)
+            continue
+        if estado.signer_reported_dt:
+            resultado["fecha"] = estado.signer_reported_dt.astimezone(ZONA_HORARIA).isoformat(timespec="seconds")
+
+        # La parte firmada del archivo: desde el inicio hasta el final de su ByteRange
+        _, _, inicio2, largo2 = [int(v) for v in firma.byte_range]
+        revision_firmada = datos[: inicio2 + largo2]
+        encontrado = registro.buscar_huella(_huella(revision_firmada)) if registro.activo() else None
+        if encontrado:
+            resultado["registro"] = {k: v for k, v in encontrado.items() if k != "huella"}
+
+        nivel = estado.modification_level
+        if not estado.intact:
+            resultado["estado"] = "modificado"
+            resultado["detalle"] = "El contenido firmado fue alterado: el documento NO es el original."
+        elif estado.coverage == SignatureCoverageLevel.ENTIRE_FILE or nivel in (
+            ModificationLevel.NONE, ModificationLevel.LTA_UPDATES
+        ):
+            resultado["estado"] = "valido"
+            resultado["detalle"] = "El documento no fue modificado después de esta firma."
+        elif nivel == ModificationLevel.FORM_FILLING:
+            resultado["estado"] = "valido"
+            resultado["detalle"] = ("Después de esta firma solo se agregaron otras firmas o "
+                                    "se llenaron campos permitidos.")
+        else:
+            resultado["estado"] = "cambios"
+            resultado["detalle"] = ("El documento fue editado DESPUÉS de esta firma "
+                                    "(se agregó o cambió contenido).")
+        resultados.append(resultado)
+    return resultados
 
 
 # ---------------------------------------------------------------------------
@@ -664,11 +762,13 @@ async def firmar(
     if certificado is not None and certificado.filename:
         datos_cert = await _leer_limitado(certificado, MAX_CERT_BYTES, "certificado")
     nombre_doc = _nombre_seguro(pdf.filename)
+    # Código único y difícil de adivinar para el enlace de verificación del QR
+    codigo = secrets.token_urlsafe(9) if registro.activo() else None
 
     try:
-        pdf_firmado, firmante, simple = await run_in_threadpool(
+        pdf_firmado, datos_firma = await run_in_threadpool(
             firmar_pdf, datos_pdf, nombre_doc, pagina, posicion, lugar, razon,
-            datos_cert, contrasena, firmante_registrado, ANCHOS_SELLO[tamano], x, y,
+            datos_cert, contrasena, firmante_registrado, ANCHOS_SELLO[tamano], x, y, codigo,
         )
     except HTTPException:
         raise
@@ -679,14 +779,57 @@ async def firmar(
         # Soltar las referencias al certificado y la clave cuanto antes
         del datos_cert, contrasena
 
+    if codigo:
+        # Guardar en el registro: solo datos de la firma y la huella del PDF firmado
+        try:
+            await run_in_threadpool(
+                registro.guardar, {**datos_firma, "codigo": codigo, "huella": _huella(pdf_firmado)}
+            )
+        except Exception:
+            # Sin registro, el QR apuntaría a un código inexistente: no se entrega
+            raise HTTPException(503, "No se pudo registrar la firma. Intenta de nuevo en un momento.")
+
     nombre_salida = Path(nombre_doc).stem + "_firmado.pdf"
-    return Response(
-        content=pdf_firmado,
-        media_type="application/pdf",
-        headers={
-            "Content-Disposition": _descarga(nombre_salida),
-            "X-Firmante": quote(firmante),
-            "X-Tipo-Firma": "simple" if simple else "certificado",
-            "Cache-Control": "no-store",
-        },
-    )
+    cabeceras = {
+        "Content-Disposition": _descarga(nombre_salida),
+        "X-Firmante": quote(datos_firma["firmante"]),
+        "X-Tipo-Firma": datos_firma["tipo"],
+        "Cache-Control": "no-store",
+    }
+    if codigo:
+        cabeceras["X-Codigo-Verificacion"] = codigo
+    return Response(content=pdf_firmado, media_type="application/pdf", headers=cabeceras)
+
+
+CODIGO_VALIDO = re.compile(r"^[A-Za-z0-9_-]{8,32}$")
+
+
+@app.get("/registro/{codigo}")
+def ver_registro(codigo: str, request: Request):
+    """Pública: datos de una firma registrada (lo que abre el QR)."""
+    limitar_consultas(request)
+    if not registro.activo() or not CODIGO_VALIDO.match(codigo):
+        raise HTTPException(404, "No existe una firma con ese código.")
+    try:
+        encontrado = registro.buscar_codigo(codigo)
+    except Exception:
+        raise HTTPException(503, "El registro no está disponible. Intenta en un momento.")
+    if not encontrado:
+        raise HTTPException(404, "No existe una firma con ese código.")
+    return {k: v for k, v in encontrado.items() if k != "huella"}
+
+
+@app.post("/verificar-pdf")
+async def verificar_pdf(request: Request, pdf: UploadFile = File(...)):
+    """Pública: revisa las firmas de un PDF. El archivo solo se lee en memoria."""
+    limitar_consultas(request)
+    datos = await _leer_limitado(pdf, MAX_PDF_BYTES, "PDF")
+    if b"%PDF-" not in datos[:1024]:
+        raise HTTPException(400, "El archivo no es un PDF.")
+    try:
+        firmas = await run_in_threadpool(analizar_pdf, datos)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(500, "No se pudo revisar el documento.")
+    return {"firmas": firmas}
