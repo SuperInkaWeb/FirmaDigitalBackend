@@ -43,11 +43,13 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+import qrcode
+from PIL import Image, ImageDraw, ImageFont
 from pyhanko.pdf_utils import layout
+from pyhanko.pdf_utils.images import PdfImage
 from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
 from pyhanko.sign import fields, signers
-from pyhanko.stamp.qr import QRStamp, QRStampStyle
-from pyhanko.stamp.text import TextStamp
+from pyhanko.stamp.static import StaticStampStyle
 
 
 # ---------------------------------------------------------------------------
@@ -78,7 +80,7 @@ if len(CLAVE_ACCESO) < 8:
 
 
 def _cargar_firmantes() -> list[dict]:
-    """FIRMANTES es una lista JSON: [{"nombre", "identificacion", "clave_sha256"}].
+    """FIRMANTES es una lista JSON: [{"nombre", "identificacion", "clave_sha256", "lugar"}].
     Se guarda solo el hash (huella) de cada clave, nunca la clave."""
     crudo = os.environ.get("FIRMANTES", "").strip()
     if not crudo:
@@ -90,6 +92,7 @@ def _cargar_firmantes() -> list[dict]:
                 "nombre": str(f["nombre"]).strip().upper(),
                 "identificacion": str(f["identificacion"]).strip(),
                 "clave_sha256": str(f["clave_sha256"]).strip().lower(),
+                "lugar": str(f.get("lugar", "")).strip(),
             }
             for f in lista
         ]
@@ -193,35 +196,67 @@ def verificar_acceso(request: Request, clave: str | None) -> dict | None:
 # Sello visual propio de la app (con QR de contenido verdadero)
 # ---------------------------------------------------------------------------
 
-class _SelloQR(QRStamp):
-    """Igual al sello QR de pyHanko, pero sin convertir el QR en un enlace web
-    (nuestro QR contiene texto, no una URL)."""
-
-    def apply(self, dest_page, x, y, **kwargs):
-        return TextStamp.apply(self, dest_page, x, y, **kwargs)
-
-
-class _EstiloSello(QRStampStyle):
-    def create_stamp(self, writer, box, text_params):
-        contenido_qr = text_params.pop("url")
-        return _SelloQR(
-            writer, style=self, url=contenido_qr, text_params=text_params, box=box
-        )
-
-
-ESTILO_SELLO = _EstiloSello(
-    stamp_text="%(titulo)s\n%(firmante)s\n%(detalle)s",
-    border_width=0,
-    innsep=2,
-    inner_content_layout=layout.SimpleBoxLayoutRule(
-        x_align=layout.AxisAlignment.ALIGN_MIN,
-        y_align=layout.AxisAlignment.ALIGN_MID,
-        inner_content_scaling=layout.InnerScaling.SHRINK_TO_FIT,
-    ),
-)
-
-ANCHO_SELLO = 250
+ANCHO_SELLO = 250  # en puntos (1/72 de pulgada)
 ALTO_SELLO = 100
+PX_POR_PUNTO = 6  # resolución de la imagen del sello (nítida al imprimir)
+
+CARPETA_FUENTES = Path(__file__).with_name("fuentes")
+FUENTE_NORMAL = CARPETA_FUENTES / "DejaVuSansMono.ttf"
+FUENTE_NEGRITA = CARPETA_FUENTES / "DejaVuSansMono-Bold.ttf"
+
+
+def _partir_en_lineas(texto: str, fuente, ancho_max: int, dibujo) -> list[str]:
+    """Reparte las palabras en líneas que quepan en el ancho disponible."""
+    lineas, actual = [], ""
+    for palabra in texto.split():
+        prueba = f"{actual} {palabra}".strip()
+        if dibujo.textlength(prueba, font=fuente) <= ancho_max or not actual:
+            actual = prueba
+        else:
+            lineas.append(actual)
+            actual = palabra
+    if actual:
+        lineas.append(actual)
+    return lineas
+
+
+def _imagen_sello(contenido_qr: str, titulo: str, firmante: str, detalle: str) -> Image.Image:
+    """Dibuja el sello: QR a la izquierda; a la derecha el título, el nombre
+    en negrita grande y el lugar con la fecha. Fondo transparente."""
+    ancho, alto = ANCHO_SELLO * PX_POR_PUNTO, ALTO_SELLO * PX_POR_PUNTO
+    imagen = Image.new("LA", (ancho, alto), (255, 0))
+    dibujo = ImageDraw.Draw(imagen)
+
+    # QR (cuadrado, a toda la altura)
+    qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, border=1)
+    qr.add_data(contenido_qr)
+    qr.make()
+    lado_qr = alto
+    img_qr = qr.make_image().convert("L").resize((lado_qr, lado_qr), Image.NEAREST)
+    imagen.paste(Image.merge("LA", (img_qr, Image.new("L", img_qr.size, 255))), (0, 0))
+
+    # Texto
+    x = lado_qr + int(alto * 0.06)
+    ancho_texto = ancho - x
+    for tam_nombre in range(int(alto * 0.20), int(alto * 0.09), -2):
+        f_nombre = ImageFont.truetype(str(FUENTE_NEGRITA), tam_nombre)
+        f_normal = ImageFont.truetype(str(FUENTE_NORMAL), int(tam_nombre * 0.62))
+        lineas_nombre = _partir_en_lineas(firmante, f_nombre, ancho_texto, dibujo)
+        bloques = (
+            [(t, f_normal) for t in titulo.split("\n")]
+            + [(t, f_nombre) for t in lineas_nombre]
+            + [(t, f_normal) for t in _partir_en_lineas(detalle, f_normal, ancho_texto, dibujo)]
+        )
+        alto_total = sum(int(f.size * 1.15) for _, f in bloques)
+        cabe = all(dibujo.textlength(t, font=f) <= ancho_texto for t, f in bloques)
+        if cabe and alto_total <= alto and len(lineas_nombre) <= 3:
+            break
+
+    y = (alto - alto_total) // 2
+    for texto, fuente in bloques:
+        dibujo.text((x, y), texto, font=fuente, fill=(0, 255))
+        y += int(fuente.size * 1.15)
+    return imagen
 MARGEN = 36
 POSICIONES = {
     "inferior-derecha", "inferior-izquierda", "superior-derecha", "superior-izquierda",
@@ -406,7 +441,7 @@ def firmar_pdf(
     fecha_corta = ahora.strftime("%Y-%m-%d %H:%M")
     detalle = f"{lugar}, {fecha_corta}" if lugar else f"Fecha: {fecha_corta}"
     if simple:
-        titulo = "Firmado electronicamente por:"
+        titulo = "Firmado electrónicamente por:"
         tipo = "TIPO: FIRMA ELECTRONICA"
     else:
         titulo = "Firmado digitalmente por:"
@@ -446,18 +481,19 @@ def firmar_pdf(
         location=lugar or None,
         reason=razon or None,
     )
-    pdf_signer = signers.PdfSigner(metadatos, signer=firmador, stamp_style=ESTILO_SELLO)
-    salida = io.BytesIO()
-    pdf_signer.sign_pdf(
-        writer,
-        output=salida,
-        appearance_text_params={
-            "url": contenido_qr,
-            "titulo": titulo,
-            "firmante": firmante,
-            "detalle": detalle,
-        },
+    estilo = StaticStampStyle(
+        background=PdfImage(_imagen_sello(contenido_qr, titulo, firmante, detalle)),
+        background_layout=layout.SimpleBoxLayoutRule(
+            x_align=layout.AxisAlignment.ALIGN_MIN,
+            y_align=layout.AxisAlignment.ALIGN_MID,
+            margins=layout.Margins.uniform(0),
+        ),
+        background_opacity=1.0,
+        border_width=0,
     )
+    pdf_signer = signers.PdfSigner(metadatos, signer=firmador, stamp_style=estilo)
+    salida = io.BytesIO()
+    pdf_signer.sign_pdf(writer, output=salida)
     return salida.getvalue(), firmante, simple
 
 
@@ -475,7 +511,11 @@ def verificar(request: Request, x_clave_acceso: str | None = Header(default=None
     firmante = verificar_acceso(request, x_clave_acceso)
     datos = None
     if firmante:
-        datos = {"nombre": firmante["nombre"], "identificacion": firmante["identificacion"]}
+        datos = {
+            "nombre": firmante["nombre"],
+            "identificacion": firmante["identificacion"],
+            "lugar": firmante["lugar"],
+        }
     return {"acceso": True, "firmante": datos}
 
 
