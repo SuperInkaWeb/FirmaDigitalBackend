@@ -8,7 +8,7 @@ Dos formas de firmar un PDF:
 2. Firma simple NO acreditada, para firmantes registrados por el
    administrador (variable FIRMANTES). Cada firmante tiene su propia clave,
    y su nombre queda fijo: nadie puede firmar a nombre de otra persona.
-   El sello y el QR dicen claramente que es una firma simple, no acreditada.
+   El QR indica el tipo de firma: "FIRMA ELECTRONICA SIMPLE".
 
 Reglas de seguridad que cumple este archivo:
 - El certificado y su contraseña solo viven en memoria durante la firma.
@@ -406,11 +406,11 @@ def firmar_pdf(
     fecha_corta = ahora.strftime("%Y-%m-%d %H:%M")
     detalle = f"{lugar}, {fecha_corta}" if lugar else f"Fecha: {fecha_corta}"
     if simple:
-        titulo = "FIRMA SIMPLE - NO ACREDITADA\nFirmado electronicamente por:"
-        tipo = "FIRMA SIMPLE NO ACREDITADA - no valida en FirmaEC"
+        titulo = "Firmado electronicamente por:"
+        tipo = "TIPO: FIRMA ELECTRONICA SIMPLE"
     else:
         titulo = "Firmado digitalmente por:"
-        tipo = "FIRMA CON CERTIFICADO DIGITAL"
+        tipo = "TIPO: FIRMA CON CERTIFICADO DIGITAL"
 
     lineas_qr = [f"FIRMADO POR: {firmante}"]
     if identificacion:
