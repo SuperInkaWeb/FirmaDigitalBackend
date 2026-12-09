@@ -196,73 +196,78 @@ def verificar_acceso(request: Request, clave: str | None) -> dict | None:
 # Sello visual propio de la app (con QR de contenido verdadero)
 # ---------------------------------------------------------------------------
 
-# Tamaños del sello (ancho en puntos; 72 puntos = 1 pulgada). El alto sale de la proporción.
-ANCHOS_SELLO = {"pequeno": 130, "mediano": 180, "grande": 250}
-PROPORCION_SELLO = 2.8  # ancho / alto
-# La imagen del sello se dibuja siempre a esta resolución (nítida al imprimir)
-ANCHO_PX, ALTO_PX = 1400, 500
+# Medidas del sello en puntos (72 puntos = 1 pulgada). El tamaño "pequeno" es
+# 110 x 36, el formato común de los sellos con QR; los otros lo agrandan igual.
+ANCHO_BASE, ALTO_BASE = 110.0, 36.0
+ESCALAS_SELLO = {"pequeno": 1.0, "mediano": 1.4, "grande": 1.9}
+ANCHOS_SELLO = {k: round(ANCHO_BASE * v, 2) for k, v in ESCALAS_SELLO.items()}
+PROPORCION_SELLO = ANCHO_BASE / ALTO_BASE  # ancho / alto
+PX_POR_PUNTO = 12  # resolución de la imagen del sello (nítida al imprimir)
 
 CARPETA_FUENTES = Path(__file__).with_name("fuentes")
-FUENTE_NORMAL = CARPETA_FUENTES / "DejaVuSansMono.ttf"
-FUENTE_NEGRITA = CARPETA_FUENTES / "DejaVuSansMono-Bold.ttf"
+FUENTE_NORMAL = CARPETA_FUENTES / "CourierPrime-Regular.ttf"
+FUENTE_NEGRITA = CARPETA_FUENTES / "CourierPrime-Bold.ttf"
+
+# Posición de cada línea (en puntos, sobre el sello de 110 x 36):
+# x donde empieza el texto, y de la línea base (desde abajo) y tamaño de letra
+X_TEXTO = 36.67
+TAM_PEQUENO, TAM_NOMBRE = 3.25, 6.25
+Y_LINEA_1, Y_LINEA_2 = 24.21, 19.93  # textos pequeños
+Y_NOMBRE_1, Y_NOMBRE_2 = 14.51, 9.57  # nombre en negrita (dos líneas)
 
 
-def _partir_en_lineas(texto: str, fuente, ancho_max: int, dibujo) -> list[str]:
-    """Reparte las palabras en líneas que quepan en el ancho disponible."""
-    lineas, actual = [], ""
-    for palabra in texto.split():
-        prueba = f"{actual} {palabra}".strip()
-        if dibujo.textlength(prueba, font=fuente) <= ancho_max or not actual:
-            actual = prueba
-        else:
-            lineas.append(actual)
-            actual = palabra
-    if actual:
-        lineas.append(actual)
-    return lineas
+def _partir_nombre(nombre: str) -> list[str]:
+    """Divide el nombre en dos líneas lo más parejas posible
+    (por ejemplo: "MARIO AGUSTÍN" / "SOLIS INGA")."""
+    palabras = nombre.split()
+    if len(palabras) <= 1:
+        return [nombre]
+    mejor = None
+    for i in range(1, len(palabras)):
+        a, b = " ".join(palabras[:i]), " ".join(palabras[i:])
+        if mejor is None or max(len(a), len(b)) < max(len(mejor[0]), len(mejor[1])):
+            mejor = (a, b)
+    return list(mejor)
 
 
 def _imagen_sello(contenido_qr: str, titulo: str, firmante: str, detalle: str) -> Image.Image:
-    """Dibuja el sello: QR a la izquierda; a la derecha el título, el nombre
-    en negrita grande y el lugar con la fecha. Fondo transparente."""
-    ancho, alto = ANCHO_PX, ALTO_PX
+    """Dibuja el sello de 110 x 36 puntos: QR de 36 x 36 a la izquierda y, a la
+    derecha, lugar y fecha, el título y el nombre en negrita en dos líneas.
+    Fondo transparente. El PDF lo escala al tamaño elegido."""
+    k = PX_POR_PUNTO
+    ancho, alto = int(ANCHO_BASE * k), int(ALTO_BASE * k)
     imagen = Image.new("LA", (ancho, alto), (255, 0))
     dibujo = ImageDraw.Draw(imagen)
 
-    # QR (cuadrado, a toda la altura)
-    qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, border=1)
+    # QR (36 x 36 puntos, sin margen, como los sellos comunes)
+    qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, border=0)
     qr.add_data(contenido_qr)
     qr.make()
-    lado_qr = alto
-    img_qr = qr.make_image().convert("L").resize((lado_qr, lado_qr), Image.NEAREST)
+    img_qr = qr.make_image().convert("L").resize((alto, alto), Image.NEAREST)
     imagen.paste(Image.merge("LA", (img_qr, Image.new("L", img_qr.size, 255))), (0, 0))
 
-    # Texto
-    x = lado_qr + int(alto * 0.06)
-    ancho_texto = ancho - x
-    # Proporciones parecidas a los sellos con QR más comunes: el nombre ocupa
-    # cerca de 1/5 del alto y el texto pequeño es la mitad del nombre.
-    def interlineado(fuente) -> int:
-        return int(fuente.size * (1.1 if fuente is f_nombre else 1.35))
-
-    for tam_nombre in range(int(alto * 0.21), int(alto * 0.08), -2):
-        f_nombre = ImageFont.truetype(str(FUENTE_NEGRITA), tam_nombre)
-        f_normal = ImageFont.truetype(str(FUENTE_NORMAL), int(tam_nombre * 0.49))
-        lineas_nombre = _partir_en_lineas(firmante, f_nombre, ancho_texto, dibujo)
-        bloques = (
-            [(t, f_normal) for t in titulo.split("\n")]
-            + [(t, f_nombre) for t in lineas_nombre]
-            + [(t, f_normal) for t in _partir_en_lineas(detalle, f_normal, ancho_texto, dibujo)]
-        )
-        alto_total = sum(interlineado(f) for _, f in bloques)
-        cabe = all(dibujo.textlength(t, font=f) <= ancho_texto for t, f in bloques)
-        if cabe and alto_total <= alto and len(lineas_nombre) <= 3:
+    # Texto: si una línea no cabe, se achica todo un poco
+    ancho_disponible = (ANCHO_BASE - X_TEXTO - 0.5) * k
+    lineas_nombre = _partir_nombre(firmante)
+    factor = 1.0
+    while factor > 0.5:
+        f_peq = ImageFont.truetype(str(FUENTE_NORMAL), max(1, round(TAM_PEQUENO * factor * k)))
+        f_nom = ImageFont.truetype(str(FUENTE_NEGRITA), max(1, round(TAM_NOMBRE * factor * k)))
+        anchos = [dibujo.textlength(detalle, font=f_peq), dibujo.textlength(titulo, font=f_peq)]
+        anchos += [dibujo.textlength(t, font=f_nom) for t in lineas_nombre]
+        if max(anchos) <= ancho_disponible:
             break
+        factor -= 0.05
 
-    y = (alto - alto_total) // 2
-    for texto, fuente in bloques:
-        dibujo.text((x, y), texto, font=fuente, fill=(0, 255))
-        y += interlineado(fuente)
+    def escribir(texto: str, y_pt: float, fuente) -> None:
+        dibujo.text((X_TEXTO * k, (ALTO_BASE - y_pt) * k), texto, font=fuente,
+                    fill=(0, 255), anchor="ls")  # anchor "ls": izquierda, línea base
+
+    escribir(detalle, Y_LINEA_1, f_peq)
+    escribir(titulo, Y_LINEA_2, f_peq)
+    escribir(lineas_nombre[0], Y_NOMBRE_1, f_nom)
+    if len(lineas_nombre) > 1:
+        escribir(lineas_nombre[1], Y_NOMBRE_2, f_nom)
     return imagen
 
 
