@@ -6,3 +6,4 @@ qrcode[pil]==8.2
 tzdata
 cryptography==51.0.1
 psycopg[binary]==3.3.10
+PyJWT[crypto]==2.15.1

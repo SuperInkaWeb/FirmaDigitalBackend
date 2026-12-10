@@ -33,6 +33,18 @@ _CREAR_INDICE = "CREATE INDEX IF NOT EXISTS firmas_huella ON firmas (huella)"
 _CAMPOS = ("codigo", "huella", "firmante", "identificacion", "tipo",
            "documento", "lugar", "razon", "fecha")
 
+_CREAR_USUARIOS = """
+CREATE TABLE IF NOT EXISTS usuarios (
+    sub    TEXT PRIMARY KEY,
+    correo TEXT NOT NULL,
+    nombre TEXT NOT NULL,
+    dni    TEXT NOT NULL UNIQUE,
+    rol    TEXT NOT NULL,
+    creado TEXT NOT NULL
+)
+"""
+_CAMPOS_USUARIO = ("sub", "correo", "nombre", "dni", "rol", "creado")
+
 _preparado = False
 
 
@@ -57,7 +69,7 @@ def _sql(consulta: str) -> str:
     return consulta if _url() else consulta.replace("%s", "?")
 
 
-def _ejecutar(consulta: str, valores: tuple = (), una: bool = False):
+def _ejecutar(consulta: str, valores: tuple = (), una: bool = False, todas: bool = False):
     global _preparado
     conexion = _conectar()
     try:
@@ -65,9 +77,10 @@ def _ejecutar(consulta: str, valores: tuple = (), una: bool = False):
         if not _preparado:
             cursor.execute(_CREAR_TABLA)
             cursor.execute(_CREAR_INDICE)
+            cursor.execute(_CREAR_USUARIOS)
             _preparado = True
         cursor.execute(_sql(consulta), valores)
-        fila = cursor.fetchone() if una else None
+        fila = cursor.fetchone() if una else cursor.fetchall() if todas else None
         conexion.commit()
         return fila
     finally:
@@ -93,3 +106,31 @@ def buscar_codigo(codigo: str) -> dict | None:
 def buscar_huella(huella: str) -> dict | None:
     return _a_dict(_ejecutar(
         f"SELECT {', '.join(_CAMPOS)} FROM firmas WHERE huella = %s", (huella,), una=True))
+
+
+def guardar_usuario(usuario: dict) -> None:
+    _ejecutar(
+        f"INSERT INTO usuarios ({', '.join(_CAMPOS_USUARIO)}) "
+        f"VALUES ({', '.join(['%s'] * len(_CAMPOS_USUARIO))})",
+        tuple(usuario[c] for c in _CAMPOS_USUARIO),
+    )
+
+
+def buscar_usuario(sub: str) -> dict | None:
+    fila = _ejecutar(
+        f"SELECT {', '.join(_CAMPOS_USUARIO)} FROM usuarios WHERE sub = %s", (sub,), una=True)
+    return dict(zip(_CAMPOS_USUARIO, fila)) if fila else None
+
+
+def dni_en_uso(dni: str) -> bool:
+    return _ejecutar("SELECT 1 FROM usuarios WHERE dni = %s", (dni,), una=True) is not None
+
+
+def listar_usuarios() -> list[dict]:
+    campos = ("correo", "nombre", "dni", "rol")
+    filas = _ejecutar(f"SELECT {', '.join(campos)} FROM usuarios ORDER BY creado", todas=True)
+    return [dict(zip(campos, f)) for f in filas]
+
+
+def cambiar_rol(correo: str, rol: str) -> None:
+    _ejecutar("UPDATE usuarios SET rol = %s WHERE correo = %s", (rol, correo))

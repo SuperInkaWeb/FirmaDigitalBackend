@@ -56,6 +56,7 @@ from pyhanko.sign.validation.status import SignatureCoverageLevel
 from pyhanko.sign.validation import validate_pdf_signature
 from pyhanko.stamp.static import StaticStampStyle
 
+import cuentas
 import registro
 
 
@@ -146,7 +147,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ORIGENES_PERMITIDOS,
     allow_methods=["GET", "POST"],
-    allow_headers=["X-Clave-Acceso"],
+    allow_headers=["X-Clave-Acceso", "Authorization"],
     expose_headers=["Content-Disposition", "X-Firmante", "X-Tipo-Firma", "X-Codigo-Verificacion"],
 )
 
@@ -159,6 +160,9 @@ async def _error_validacion(request: Request, exc: RequestValidationError):
         status_code=422,
         content={"detail": "Faltan datos o tienen un formato inválido."},
     )
+
+
+app.include_router(cuentas.rutas)
 
 
 # ---------------------------------------------------------------------------
@@ -199,6 +203,16 @@ def verificar_acceso(request: Request, clave: str | None) -> dict | None:
 
     fallos.append(ahora)
     raise HTTPException(401, "Clave de acceso incorrecta.")
+
+
+def identificar(request: Request, clave: str | None, autorizacion: str | None) -> dict | None:
+    """Como verificar_acceso, pero también acepta una sesión de Auth0."""
+    if not autorizacion:
+        return verificar_acceso(request, clave)
+    cuenta = cuentas.cuenta_actual(autorizacion)
+    if not cuenta["dni"]:
+        raise HTTPException(403, "Primero registra tu nombre y DNI.")
+    return {"nombre": cuenta["nombre"], "identificacion": cuenta["dni"], "correo": cuenta["correo"]}
 
 
 # Las rutas públicas de verificación no piden clave, pero tienen un límite
@@ -572,6 +586,8 @@ def firmar_pdf(
         f"DOC: {nombre_documento[:40]}",
         tipo,
     ]
+    if simple and firmante_registrado and firmante_registrado.get("correo"):
+        lineas_qr.append(f"CUENTA: {firmante_registrado['correo']}")
     if codigo:
         lineas_qr.append(f"VERIFICAR: {URL_PUBLICA}/verificar/{codigo}")
     else:
@@ -710,10 +726,11 @@ def vista_sello(
     request: Request,
     lugar: str = Form(""),
     x_clave_acceso: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
 ):
     """Imagen PNG del sello tal como saldrá (con un QR de muestra), para la
     vista previa donde se arrastra la firma."""
-    firmante = verificar_acceso(request, x_clave_acceso)
+    firmante = identificar(request, x_clave_acceso, authorization)
     lugar = _texto_seguro(lugar, 60)
     fecha = datetime.now(ZONA_HORARIA).strftime("%Y-%m-%d %H:%M")
     if firmante:
@@ -744,8 +761,9 @@ async def firmar(
     x: float | None = Form(None),
     y: float | None = Form(None),
     x_clave_acceso: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
 ):
-    firmante_registrado = verificar_acceso(request, x_clave_acceso)
+    firmante_registrado = identificar(request, x_clave_acceso, authorization)
     lugar = _texto_seguro(lugar, 60)
     razon = _texto_seguro(razon, 80)
 
