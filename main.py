@@ -183,6 +183,8 @@ def _ip_cliente(request: Request) -> str:
 def verificar_acceso(request: Request, clave: str | None) -> dict | None:
     """Devuelve el firmante registrado dueño de la clave, o None si es la clave
     general del administrador. Si la clave es incorrecta, lanza un error 401."""
+    if cuentas.activas():
+        raise HTTPException(401, "Inicia sesión con tu cuenta.")
     ip = _ip_cliente(request)
     ahora = time.monotonic()
     fallos = _fallos_por_ip[ip]
@@ -725,6 +727,7 @@ def verificar(request: Request, x_clave_acceso: str | None = Header(default=None
 def vista_sello(
     request: Request,
     lugar: str = Form(""),
+    con_certificado: bool = Form(False),
     x_clave_acceso: str | None = Header(default=None),
     authorization: str | None = Header(default=None),
 ):
@@ -733,7 +736,7 @@ def vista_sello(
     firmante = identificar(request, x_clave_acceso, authorization)
     lugar = _texto_seguro(lugar, 60)
     fecha = datetime.now(ZONA_HORARIA).strftime("%Y-%m-%d %H:%M")
-    if firmante:
+    if firmante and not con_certificado:
         titulo, nombre = "Firmado electrónicamente por:", firmante["nombre"]
     else:
         titulo, nombre = "Firmado digitalmente por:", "NOMBRE DEL CERTIFICADO"

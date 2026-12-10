@@ -24,6 +24,10 @@ def _config() -> tuple[str, str]:
             os.environ.get("AUTH0_CLIENT_ID", "").strip())
 
 
+def activas() -> bool:
+    return all(_config())
+
+
 def _clave_publica(dominio: str, token: str):
     cliente = _clientes_jwks.setdefault(
         dominio, jwt.PyJWKClient(f"https://{dominio}/.well-known/jwks.json"))
