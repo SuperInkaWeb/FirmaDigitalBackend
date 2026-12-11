@@ -104,6 +104,8 @@ def guardar_datos(
     authorization: str | None = Header(default=None),
 ):
     cuenta = cuenta_actual(authorization)
+    if _modo() == "selfie":
+        raise HTTPException(403, "Tu nombre y documento salen de la verificación de identidad.")
     if cuenta["dni"]:
         raise HTTPException(409, "Tus datos ya están guardados y no se pueden cambiar.")
     nombre = " ".join(nombre.split()).upper()
@@ -158,6 +160,36 @@ def _estado_didit(decision: dict, dni: str) -> str:
     return "en_revision" if estado == "in review" else "pendiente"
 
 
+def _datos_documento(decision: dict) -> tuple[str, str]:
+    """Nombre y número de documento leídos por Didit ('' si no se pueden usar)."""
+    doc = (decision.get("id_verifications") or [{}])[0]
+    numero = re.sub(r"\D", "", str(doc.get("document_number") or ""))
+    if str(doc.get("issuing_state", "")).upper() == "PER" and len(numero) == 9:
+        numero = numero[:8]  # el DNI de Perú trae un dígito verificador al final
+    nombre = str(doc.get("full_name") or f"{doc.get('first_name', '')} {doc.get('last_name', '')}")
+    nombre = " ".join(re.sub(r"[^\w '\-]|[\d_]", " ", nombre).split()).upper()
+    valido = re.fullmatch(r"[0-9]{8,10}", numero) and 5 <= len(nombre) <= 80
+    return (nombre, numero) if valido else ("", "")
+
+
+def _registrar_desde_documento(cuenta: dict, decision: dict) -> str:
+    """Crea la cuenta con los datos del documento verificado y devuelve el estado."""
+    nombre, dni = _datos_documento(decision)
+    if not dni:
+        return "sin_datos"
+    if registro.dni_en_uso(dni):
+        return "duplicado"
+    try:
+        registro.guardar_usuario({
+            "sub": cuenta["sub"], "correo": cuenta["correo"], "nombre": nombre, "dni": dni,
+            "rol": "usuario", "creado": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        })
+    except Exception:
+        if not registro.buscar_usuario(cuenta["sub"]):
+            raise
+    return "verificado"
+
+
 def exige_verificacion(cuenta: dict) -> bool:
     """Se exige verificar solo si hay con qué: Didit, o la consulta de su documento."""
     return _modo() == "selfie" or consulta_dni.disponible(cuenta["dni"])
@@ -187,10 +219,16 @@ def _estado(cuenta: dict) -> dict:
         return {"estado": "sin_iniciar" if disponible else "no_disponible", "modo": modo}
     if not previa or previa["session_id"] == CONSULTA:
         return {"estado": "sin_iniciar", "modo": modo}
-    if previa["estado"] in ("verificado", "no_coincide"):
+    if previa["estado"] in ("verificado", "no_coincide", "duplicado", "sin_datos"):
         return {"estado": previa["estado"], "modo": modo}
     try:
-        nuevo = _estado_didit(didit.consultar_decision(previa["session_id"]), cuenta["dni"])
+        decision = didit.consultar_decision(previa["session_id"])
+        if cuenta["dni"]:  # cuenta antigua, con datos escritos a mano
+            nuevo = _estado_didit(decision, cuenta["dni"])
+        elif str(decision.get("status", "")).lower() == "approved":
+            nuevo = _registrar_desde_documento(cuenta, decision)
+        else:
+            nuevo = _estado_didit(decision, "0")
     except Exception:
         return {"estado": previa["estado"], "modo": modo}
     if nuevo != previa["estado"]:
@@ -203,8 +241,6 @@ def iniciar_verificacion(authorization: str | None = Header(default=None)):
     cuenta = cuenta_actual(authorization)
     if _modo() != "selfie":
         raise HTTPException(404, "La verificación con selfie no está activada.")
-    if not cuenta["dni"]:
-        raise HTTPException(403, "Primero registra tu nombre y DNI.")
     try:
         volver_a = os.environ.get("URL_PUBLICA", "https://firma-digital-app.vercel.app").rstrip("/")
         sesion = didit.crear_sesion(cuenta["sub"], volver_a)
