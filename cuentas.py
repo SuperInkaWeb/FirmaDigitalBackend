@@ -1,12 +1,15 @@
 """Cuentas con Auth0: inicio de sesión, roles y datos del usuario (nombre y DNI).
 
-Roles: super_admin (el correo de SUPER_ADMIN_EMAIL), admin y usuario.
+Roles: admin y usuario. Es admin quien escribe CODIGO_ADMIN; el correo de
+SUPER_ADMIN_EMAIL (el dueño) lo es siempre y nadie se lo puede quitar.
 El DNI o cédula se puede comparar con el nombre (consulta_dni.py).
 Sin AUTH0_DOMAIN y AUTH0_CLIENT_ID las cuentas quedan apagadas.
 """
 
+import hmac
 import os
 import re
+import time
 from datetime import datetime, timezone
 
 import jwt
@@ -18,6 +21,24 @@ import registro
 rutas = APIRouter()
 
 _clientes_jwks: dict[str, jwt.PyJWKClient] = {}
+_codigos_fallidos: dict[str, list[float]] = {}
+
+
+def _dueno() -> str:
+    return os.environ.get("SUPER_ADMIN_EMAIL", "").strip().lower()
+
+
+def _comprobar_codigo(sub: str, codigo: str) -> None:
+    """Falla si el código de administrador no es el correcto (5 intentos por hora)."""
+    esperado = os.environ.get("CODIGO_ADMIN", "").strip()
+    if len(esperado) < 8:
+        raise HTTPException(403, "El registro de administradores no está activado.")
+    fallos = [t for t in _codigos_fallidos.get(sub, []) if time.time() - t < 3600]
+    if len(fallos) >= 5:
+        raise HTTPException(429, "Demasiados intentos. Prueba dentro de una hora.")
+    if not hmac.compare_digest(codigo.strip().encode(), esperado.encode()):
+        _codigos_fallidos[sub] = fallos + [time.time()]
+        raise HTTPException(403, "El código de administrador no es correcto.")
 
 
 def _config() -> tuple[str, str]:
@@ -54,13 +75,12 @@ def cuenta_actual(autorizacion: str | None) -> dict:
         raise HTTPException(403, "Confirma tu correo (revisa tu bandeja) y vuelve a entrar.")
 
     guardado = registro.buscar_usuario(datos["sub"]) or {}
-    es_super = correo == os.environ.get("SUPER_ADMIN_EMAIL", "").strip().lower()
     return {
         "sub": datos["sub"],
         "correo": correo,
         "nombre": guardado.get("nombre", ""),
         "dni": guardado.get("dni", ""),
-        "rol": "super_admin" if es_super else guardado.get("rol", "usuario"),
+        "rol": "admin" if correo == _dueno() else guardado.get("rol", "usuario"),
     }
 
 
@@ -77,6 +97,7 @@ def ver_cuenta(authorization: str | None = Header(default=None)):
 def guardar_datos(
     nombre: str = Form(...),
     dni: str = Form(...),
+    codigo: str = Form(""),
     authorization: str | None = Header(default=None),
 ):
     cuenta = cuenta_actual(authorization)
@@ -90,11 +111,26 @@ def guardar_datos(
         raise HTTPException(400, "El DNI o cédula debe tener de 8 a 10 números.")
     if registro.dni_en_uso(dni):
         raise HTTPException(409, "Ese DNI ya está registrado en otra cuenta.")
+    rol = "usuario"
+    if codigo:
+        _comprobar_codigo(cuenta["sub"], codigo)
+        rol = "admin"
     registro.guardar_usuario({
         "sub": cuenta["sub"], "correo": cuenta["correo"], "nombre": nombre, "dni": dni,
-        "rol": "usuario", "creado": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "rol": rol, "creado": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     })
-    return _publico({**cuenta, "nombre": nombre, "dni": dni})
+    return _publico({**cuenta, "nombre": nombre, "dni": dni,
+                     "rol": "admin" if cuenta["rol"] == "admin" else rol})
+
+
+@rutas.post("/yo/admin")
+def hacerse_admin(codigo: str = Form(...), authorization: str | None = Header(default=None)):
+    cuenta = cuenta_actual(authorization)
+    if not cuenta["dni"]:
+        raise HTTPException(403, "Primero registra tu nombre y DNI.")
+    _comprobar_codigo(cuenta["sub"], codigo)
+    registro.cambiar_rol(cuenta["correo"], "admin")
+    return _publico({**cuenta, "rol": "admin"})
 
 
 # Marca en la tabla: descarta resultados guardados con otro proveedor
@@ -129,11 +165,11 @@ def verificar_dni(authorization: str | None = Header(default=None)):
 
 @rutas.get("/usuarios")
 def ver_usuarios(authorization: str | None = Header(default=None)):
-    if cuenta_actual(authorization)["rol"] not in ("admin", "super_admin"):
+    if cuenta_actual(authorization)["rol"] != "admin":
         raise HTTPException(403, "Solo un administrador puede ver los usuarios.")
-    superior = os.environ.get("SUPER_ADMIN_EMAIL", "").strip().lower()
     return [
-        {**u, "rol": "super_admin" if u["correo"] == superior else u["rol"]}
+        {**u, "rol": "admin" if u["correo"] == _dueno() else u["rol"],
+         "fijo": u["correo"] == _dueno()}
         for u in registro.listar_usuarios()
     ]
 
@@ -144,9 +180,11 @@ def cambiar_rol(
     rol: str = Form(...),
     authorization: str | None = Header(default=None),
 ):
-    if cuenta_actual(authorization)["rol"] != "super_admin":
-        raise HTTPException(403, "Solo el super administrador puede cambiar roles.")
+    if cuenta_actual(authorization)["rol"] != "admin":
+        raise HTTPException(403, "Solo un administrador puede cambiar roles.")
     if rol not in ("admin", "usuario"):
         raise HTTPException(400, "Rol no válido.")
+    if correo.strip().lower() == _dueno():
+        raise HTTPException(403, "El rol del dueño no se puede cambiar.")
     registro.cambiar_rol(correo.strip().lower(), rol)
     return {"ok": True}
