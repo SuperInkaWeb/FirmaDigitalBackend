@@ -156,7 +156,3 @@ def guardar_verificacion(sub: str, session_id: str, estado: str) -> None:
 def buscar_verificacion(sub: str) -> dict | None:
     fila = _ejecutar("SELECT session_id, estado FROM verificaciones WHERE sub = %s", (sub,), una=True)
     return {"session_id": fila[0], "estado": fila[1]} if fila else None
-
-
-def actualizar_estado(sub: str, estado: str) -> None:
-    _ejecutar("UPDATE verificaciones SET estado = %s WHERE sub = %s", (estado, sub))

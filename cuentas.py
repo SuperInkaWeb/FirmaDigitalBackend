@@ -1,7 +1,7 @@
 """Cuentas con Auth0: inicio de sesión, roles y datos del usuario (nombre y DNI).
 
 Roles: super_admin (el correo de SUPER_ADMIN_EMAIL), admin y usuario.
-El DNI todavía NO se valida contra ninguna fuente oficial.
+El DNI o cédula se puede comparar con el nombre (consulta_dni.py).
 Sin AUTH0_DOMAIN y AUTH0_CLIENT_ID las cuentas quedan apagadas.
 """
 
@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 import jwt
 from fastapi import APIRouter, Form, Header, HTTPException
 
-import didit
+import consulta_dni
 import registro
 
 rutas = APIRouter()
@@ -97,48 +97,34 @@ def guardar_datos(
     return _publico({**cuenta, "nombre": nombre, "dni": dni})
 
 
-def _estado_de(decision: dict, dni: str) -> str:
-    estado = str(decision.get("status", "")).lower()
-    if estado == "approved":
-        documentos = decision.get("id_verifications") or [{}]
-        numero = str(documentos[0].get("document_number", "")).strip()
-        return "verificado" if numero == dni else "no_coincide"
-    if estado in ("declined", "expired", "kyc expired", "abandoned"):
-        return "rechazado"
-    if estado == "in review":
-        return "en_revision"
-    return "pendiente"
-
-
-@rutas.post("/verificar-dni/iniciar")
-def iniciar_verificacion(authorization: str | None = Header(default=None)):
-    cuenta = cuenta_actual(authorization)
-    if not cuenta["dni"]:
-        raise HTTPException(403, "Primero registra tu nombre y DNI.")
-    try:
-        sesion = didit.crear_sesion(cuenta["sub"])
-    except Exception:
-        raise HTTPException(502, "No se pudo iniciar la verificación. Intenta más tarde.")
-    registro.guardar_verificacion(cuenta["sub"], sesion["session_id"], "pendiente")
-    return {"url": sesion["url"]}
+# Marca en la tabla: descarta resultados guardados con otro proveedor
+CONSULTA = "consulta"
 
 
 @rutas.get("/verificar-dni/estado")
 def estado_verificacion(authorization: str | None = Header(default=None)):
     cuenta = cuenta_actual(authorization)
     previa = registro.buscar_verificacion(cuenta["sub"])
-    if not previa:
-        return {"estado": "sin_iniciar"}
-    if previa["estado"] in ("verificado", "no_coincide"):
+    if previa and previa["session_id"] == CONSULTA:
         return {"estado": previa["estado"]}
+    return {"estado": "sin_iniciar" if consulta_dni.disponible(cuenta["dni"]) else "no_disponible"}
+
+
+@rutas.post("/verificar-dni")
+def verificar_dni(authorization: str | None = Header(default=None)):
+    estado = estado_verificacion(authorization)["estado"]
+    if estado != "sin_iniciar":
+        return {"estado": estado}  # ya resuelto: no gasta otra consulta
+    cuenta = cuenta_actual(authorization)
     try:
-        decision = didit.consultar_decision(previa["session_id"])
+        resultado = consulta_dni.comprobar(cuenta["dni"], cuenta["nombre"])
     except Exception:
-        return {"estado": previa["estado"]}
-    nuevo = _estado_de(decision, cuenta["dni"])
-    if nuevo != previa["estado"]:
-        registro.actualizar_estado(cuenta["sub"], nuevo)
-    return {"estado": nuevo}
+        raise HTTPException(502, "No se pudo consultar el documento. Intenta más tarde.")
+    if resultado is None:
+        return {"estado": "no_encontrado"}
+    estado = "verificado" if resultado else "no_coincide"
+    registro.guardar_verificacion(cuenta["sub"], CONSULTA, estado)
+    return {"estado": estado}
 
 
 @rutas.get("/usuarios")
