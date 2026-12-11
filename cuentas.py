@@ -187,7 +187,8 @@ def iniciar_verificacion(authorization: str | None = Header(default=None)):
     if not cuenta["dni"]:
         raise HTTPException(403, "Primero registra tu nombre y DNI.")
     try:
-        sesion = didit.crear_sesion(cuenta["sub"])
+        volver_a = os.environ.get("URL_PUBLICA", "https://firma-digital-app.vercel.app").rstrip("/")
+        sesion = didit.crear_sesion(cuenta["sub"], volver_a)
     except Exception:
         raise HTTPException(502, "No se pudo iniciar la verificación. Intenta más tarde.")
     registro.guardar_verificacion(cuenta["sub"], sesion["session_id"], "pendiente")

@@ -5,11 +5,12 @@ import urllib.request
 API_SESIONES = "https://verification.didit.me/v3/session/"
 
 
-def crear_sesion(vendor_data: str) -> dict:
-    cuerpo = json.dumps({
-        "workflow_id": os.environ["DIDIT_WORKFLOW_ID"],
-        "vendor_data": vendor_data,
-    }).encode("utf-8")
+def crear_sesion(vendor_data: str, volver_a: str = "") -> dict:
+    """Crea la sesión. Al terminar, Didit lleva a la persona a `volver_a`."""
+    datos = {"workflow_id": os.environ["DIDIT_WORKFLOW_ID"], "vendor_data": vendor_data}
+    if volver_a:
+        datos["callback"] = volver_a
+    cuerpo = json.dumps(datos).encode("utf-8")
     pedido = urllib.request.Request(
         API_SESIONES, data=cuerpo, method="POST",
         headers={"x-api-key": os.environ["DIDIT_API_KEY"], "Content-Type": "application/json"},
