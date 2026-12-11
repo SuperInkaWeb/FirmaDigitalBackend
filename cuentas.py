@@ -16,6 +16,7 @@ import jwt
 from fastapi import APIRouter, Form, Header, HTTPException
 
 import consulta_dni
+import didit
 import registro
 
 rutas = APIRouter()
@@ -137,17 +138,66 @@ def hacerse_admin(codigo: str = Form(...), authorization: str | None = Header(de
 CONSULTA = "consulta"
 
 
+def _modo() -> str:
+    """'selfie' (Didit: documento y selfie) si está configurado; si no, 'consulta'."""
+    configurado = all(os.environ.get(v, "").strip() for v in ("DIDIT_API_KEY", "DIDIT_WORKFLOW_ID"))
+    return "selfie" if configurado else "consulta"
+
+
+def _estado_didit(decision: dict, dni: str) -> str:
+    estado = str(decision.get("status", "")).lower()
+    if estado == "approved":
+        documentos = decision.get("id_verifications") or [{}]
+        numero = re.sub(r"\D", "", str(documentos[0].get("document_number", "")))
+        # Un DNI de Perú puede traer un dígito verificador al final
+        return "verificado" if numero[:len(dni)] == dni and len(numero) <= len(dni) + 1 else "no_coincide"
+    if estado in ("declined", "expired", "kyc expired", "abandoned"):
+        return "rechazado"
+    return "en_revision" if estado == "in review" else "pendiente"
+
+
 @rutas.get("/verificar-dni/estado")
 def estado_verificacion(authorization: str | None = Header(default=None)):
     cuenta = cuenta_actual(authorization)
+    modo = _modo()
     previa = registro.buscar_verificacion(cuenta["sub"])
-    if previa and previa["session_id"] == CONSULTA:
-        return {"estado": previa["estado"]}
-    return {"estado": "sin_iniciar" if consulta_dni.disponible(cuenta["dni"]) else "no_disponible"}
+    if modo == "consulta":
+        if previa and previa["session_id"] == CONSULTA:
+            return {"estado": previa["estado"], "modo": modo}
+        disponible = consulta_dni.disponible(cuenta["dni"])
+        return {"estado": "sin_iniciar" if disponible else "no_disponible", "modo": modo}
+    if not previa or previa["session_id"] == CONSULTA:
+        return {"estado": "sin_iniciar", "modo": modo}
+    if previa["estado"] in ("verificado", "no_coincide"):
+        return {"estado": previa["estado"], "modo": modo}
+    try:
+        nuevo = _estado_didit(didit.consultar_decision(previa["session_id"]), cuenta["dni"])
+    except Exception:
+        return {"estado": previa["estado"], "modo": modo}
+    if nuevo != previa["estado"]:
+        registro.guardar_verificacion(cuenta["sub"], previa["session_id"], nuevo)
+    return {"estado": nuevo, "modo": modo}
+
+
+@rutas.post("/verificar-dni/iniciar")
+def iniciar_verificacion(authorization: str | None = Header(default=None)):
+    cuenta = cuenta_actual(authorization)
+    if _modo() != "selfie":
+        raise HTTPException(404, "La verificación con selfie no está activada.")
+    if not cuenta["dni"]:
+        raise HTTPException(403, "Primero registra tu nombre y DNI.")
+    try:
+        sesion = didit.crear_sesion(cuenta["sub"])
+    except Exception:
+        raise HTTPException(502, "No se pudo iniciar la verificación. Intenta más tarde.")
+    registro.guardar_verificacion(cuenta["sub"], sesion["session_id"], "pendiente")
+    return {"url": sesion["url"]}
 
 
 @rutas.post("/verificar-dni")
 def verificar_dni(authorization: str | None = Header(default=None)):
+    if _modo() == "selfie":
+        raise HTTPException(404, "Usa la verificación con selfie.")
     estado = estado_verificacion(authorization)["estado"]
     if estado != "sin_iniciar":
         return {"estado": estado}  # ya resuelto: no gasta otra consulta
