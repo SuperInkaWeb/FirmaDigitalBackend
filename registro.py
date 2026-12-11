@@ -45,6 +45,14 @@ CREATE TABLE IF NOT EXISTS usuarios (
 """
 _CAMPOS_USUARIO = ("sub", "correo", "nombre", "dni", "rol", "creado")
 
+_CREAR_VERIFICACIONES = """
+CREATE TABLE IF NOT EXISTS verificaciones (
+    sub        TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    estado     TEXT NOT NULL
+)
+"""
+
 _preparado = False
 
 
@@ -78,6 +86,7 @@ def _ejecutar(consulta: str, valores: tuple = (), una: bool = False, todas: bool
             cursor.execute(_CREAR_TABLA)
             cursor.execute(_CREAR_INDICE)
             cursor.execute(_CREAR_USUARIOS)
+            cursor.execute(_CREAR_VERIFICACIONES)
             _preparado = True
         cursor.execute(_sql(consulta), valores)
         fila = cursor.fetchone() if una else cursor.fetchall() if todas else None
@@ -134,3 +143,20 @@ def listar_usuarios() -> list[dict]:
 
 def cambiar_rol(correo: str, rol: str) -> None:
     _ejecutar("UPDATE usuarios SET rol = %s WHERE correo = %s", (rol, correo))
+
+
+def guardar_verificacion(sub: str, session_id: str, estado: str) -> None:
+    _ejecutar(
+        "INSERT INTO verificaciones (sub, session_id, estado) VALUES (%s, %s, %s) "
+        "ON CONFLICT (sub) DO UPDATE SET session_id = excluded.session_id, estado = excluded.estado",
+        (sub, session_id, estado),
+    )
+
+
+def buscar_verificacion(sub: str) -> dict | None:
+    fila = _ejecutar("SELECT session_id, estado FROM verificaciones WHERE sub = %s", (sub,), una=True)
+    return {"session_id": fila[0], "estado": fila[1]} if fila else None
+
+
+def actualizar_estado(sub: str, estado: str) -> None:
+    _ejecutar("UPDATE verificaciones SET estado = %s WHERE sub = %s", (estado, sub))

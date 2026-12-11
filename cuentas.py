@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 import jwt
 from fastapi import APIRouter, Form, Header, HTTPException
 
+import didit
 import registro
 
 rutas = APIRouter()
@@ -94,6 +95,50 @@ def guardar_datos(
         "rol": "usuario", "creado": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     })
     return _publico({**cuenta, "nombre": nombre, "dni": dni})
+
+
+def _estado_de(decision: dict, dni: str) -> str:
+    estado = str(decision.get("status", "")).lower()
+    if estado == "approved":
+        documentos = decision.get("id_verifications") or [{}]
+        numero = str(documentos[0].get("document_number", "")).strip()
+        return "verificado" if numero == dni else "no_coincide"
+    if estado in ("declined", "expired", "kyc expired", "abandoned"):
+        return "rechazado"
+    if estado == "in review":
+        return "en_revision"
+    return "pendiente"
+
+
+@rutas.post("/verificar-dni/iniciar")
+def iniciar_verificacion(authorization: str | None = Header(default=None)):
+    cuenta = cuenta_actual(authorization)
+    if not cuenta["dni"]:
+        raise HTTPException(403, "Primero registra tu nombre y DNI.")
+    try:
+        sesion = didit.crear_sesion(cuenta["sub"])
+    except Exception:
+        raise HTTPException(502, "No se pudo iniciar la verificación. Intenta más tarde.")
+    registro.guardar_verificacion(cuenta["sub"], sesion["session_id"], "pendiente")
+    return {"url": sesion["url"]}
+
+
+@rutas.get("/verificar-dni/estado")
+def estado_verificacion(authorization: str | None = Header(default=None)):
+    cuenta = cuenta_actual(authorization)
+    previa = registro.buscar_verificacion(cuenta["sub"])
+    if not previa:
+        return {"estado": "sin_iniciar"}
+    if previa["estado"] in ("verificado", "no_coincide"):
+        return {"estado": previa["estado"]}
+    try:
+        decision = didit.consultar_decision(previa["session_id"])
+    except Exception:
+        return {"estado": previa["estado"]}
+    nuevo = _estado_de(decision, cuenta["dni"])
+    if nuevo != previa["estado"]:
+        registro.actualizar_estado(cuenta["sub"], nuevo)
+    return {"estado": nuevo}
 
 
 @rutas.get("/usuarios")
