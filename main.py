@@ -214,6 +214,7 @@ def identificar(request: Request, clave: str | None, autorizacion: str | None) -
     cuenta = cuentas.cuenta_actual(autorizacion)
     if not cuenta["dni"]:
         raise HTTPException(403, "Primero registra tu nombre y DNI.")
+    cuentas.exigir_verificacion(cuenta)
     return {"nombre": cuenta["nombre"], "identificacion": cuenta["dni"], "correo": cuenta["correo"]}
 
 

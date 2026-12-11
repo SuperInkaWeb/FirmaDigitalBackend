@@ -86,7 +86,9 @@ def cuenta_actual(autorizacion: str | None) -> dict:
 
 
 def _publico(cuenta: dict) -> dict:
-    return {k: cuenta[k] for k in ("correo", "nombre", "dni", "rol")}
+    datos = {k: cuenta[k] for k in ("correo", "nombre", "dni", "rol")}
+    datos["puede_firmar"] = bool(cuenta["dni"]) and puede_firmar(cuenta)
+    return datos
 
 
 @rutas.get("/yo")
@@ -156,9 +158,26 @@ def _estado_didit(decision: dict, dni: str) -> str:
     return "en_revision" if estado == "in review" else "pendiente"
 
 
+def exige_verificacion(cuenta: dict) -> bool:
+    """Se exige verificar solo si hay con qué: Didit, o la consulta de su documento."""
+    return _modo() == "selfie" or consulta_dni.disponible(cuenta["dni"])
+
+
+def puede_firmar(cuenta: dict) -> bool:
+    return not exige_verificacion(cuenta) or _estado(cuenta)["estado"] == "verificado"
+
+
+def exigir_verificacion(cuenta: dict) -> None:
+    if not puede_firmar(cuenta):
+        raise HTTPException(403, "Para firmar, primero verifica tu identidad en tu cuenta.")
+
+
 @rutas.get("/verificar-dni/estado")
 def estado_verificacion(authorization: str | None = Header(default=None)):
-    cuenta = cuenta_actual(authorization)
+    return _estado(cuenta_actual(authorization))
+
+
+def _estado(cuenta: dict) -> dict:
     modo = _modo()
     previa = registro.buscar_verificacion(cuenta["sub"])
     if modo == "consulta":
