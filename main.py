@@ -48,6 +48,7 @@ from PIL import Image, ImageDraw, ImageFont
 from pyhanko.pdf_utils import content, layout
 from pyhanko.pdf_utils.font.opentype import GlyphAccumulatorFactory
 from pyhanko.pdf_utils.generic import pdf_name
+from pyhanko.pdf_utils.images import pil_image
 from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pyhanko.sign import fields, signers
@@ -57,6 +58,7 @@ from pyhanko.sign.validation import validate_pdf_signature
 from pyhanko.stamp.static import StaticStampStyle
 
 import cuentas
+import firma_manuscrita
 import registro
 
 
@@ -121,6 +123,7 @@ URL_PUBLICA = os.environ.get("URL_PUBLICA", "https://firma-digital-app.vercel.ap
 
 MAX_PDF_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_CERT_BYTES = 100 * 1024  # 100 KB (un .p12 normal pesa 3-10 KB)
+MAX_FIRMA_BYTES = 8 * 1024 * 1024  # 8 MB (una foto de celular)
 ZONA_HORARIA = ZoneInfo("America/Guayaquil")
 
 # Marca que llevan los certificados de firma simple creados por esta app
@@ -245,6 +248,7 @@ ANCHO_BASE, ALTO_BASE = 110.0, 36.0
 ESCALAS_SELLO = {"pequeno": 1.0, "mediano": 1.4, "grande": 1.9}
 ANCHOS_SELLO = {k: round(ANCHO_BASE * v, 2) for k, v in ESCALAS_SELLO.items()}
 PROPORCION_SELLO = ANCHO_BASE / ALTO_BASE  # ancho / alto
+ALTO_FIRMA = 36.0  # espacio extra, encima del sello, para la firma a mano
 PX_POR_PUNTO = 12  # resolución de la imagen del sello (nítida al imprimir)
 
 CARPETA_FUENTES = Path(__file__).with_name("fuentes")
@@ -320,9 +324,12 @@ class SelloVectorial(content.PdfContent):
     nítido con cualquier zoom, igual que los sellos de FirmaEC.
     (La imagen de _imagen_sello solo se usa para la vista previa.)"""
 
-    def __init__(self, contenido_qr: str, titulo: str, firmante: str, detalle: str):
-        super().__init__(box=layout.BoxConstraints(width=ANCHO_BASE, height=ALTO_BASE))
+    def __init__(self, contenido_qr: str, titulo: str, firmante: str, detalle: str,
+                 firma: Image.Image | None = None):
+        alto = ALTO_BASE + (ALTO_FIRMA if firma else 0)
+        super().__init__(box=layout.BoxConstraints(width=ANCHO_BASE, height=alto))
         self.datos = (contenido_qr, titulo, firmante, detalle)
+        self.firma = firma
 
     def render(self) -> bytes:
         contenido_qr, titulo, firmante, detalle = self.datos
@@ -370,6 +377,14 @@ class SelloVectorial(content.PdfContent):
             ops.append(b"BT %s %.3f Tf 1 0 0 1 %.2f %.2f Tm %s ET" % (
                 nombre.encode(), tam * factor, X_TEXTO, y, motor.shape(texto).graphics_ops))
         ops.append(b"Q")
+
+        if self.firma:  # la firma a mano, centrada en el espacio de arriba
+            self.set_resource(content.ResourceType.XOBJECT, pdf_name("/Firma"),
+                              pil_image(self.firma, self.writer))
+            escala = min(ANCHO_BASE / self.firma.width, ALTO_FIRMA / self.firma.height)
+            ancho, alto = self.firma.width * escala, self.firma.height * escala
+            ops.append(b"q %.3f 0 0 %.3f %.3f %.3f cm /Firma Do Q" % (
+                ancho, alto, (ANCHO_BASE - ancho) / 2, ALTO_BASE))
         return b"\n".join(ops)
 
 
@@ -435,6 +450,7 @@ def _caja_sello(
     ancho: float,
     x: float | None = None,
     y: float | None = None,
+    proporcion: float = PROPORCION_SELLO,
 ):
     """Rectángulo del sello en la página. Si llegan x, y (esquina inferior
     izquierda, elegida con el mouse) se usan; si no, se usa la posición fija.
@@ -445,7 +461,7 @@ def _caja_sello(
         x0, y0, x1, y1 = [float(v) for v in pagina["/MediaBox"]]
     except KeyError:
         x0, y0, x1, y1 = 0.0, 0.0, 612.0, 792.0  # tamaño carta por defecto
-    alto = ancho / PROPORCION_SELLO
+    alto = ancho / proporcion
 
     if x is not None and y is not None:
         izq, abajo = x, y
@@ -527,6 +543,7 @@ def firmar_pdf(
     x: float | None = None,
     y: float | None = None,
     codigo: str | None = None,
+    imagen_firma: Image.Image | None = None,
 ) -> tuple[bytes, dict]:
     """Firma el PDF en memoria y devuelve (pdf_firmado, datos_de_la_firma).
     Si llega un código de verificación, el QR incluye el enlace para comprobarla."""
@@ -604,7 +621,10 @@ def firmar_pdf(
         sig_field_spec=fields.SigFieldSpec(
             sig_field_name=nombre_campo,
             on_page=indice,
-            box=_caja_sello(writer, indice, posicion, ancho, x, y),
+            box=_caja_sello(
+                writer, indice, posicion, ancho, x, y,
+                ANCHO_BASE / (ALTO_BASE + (ALTO_FIRMA if imagen_firma else 0)),
+            ),
         ),
     )
 
@@ -617,7 +637,7 @@ def firmar_pdf(
         reason=razon or None,
     )
     estilo = StaticStampStyle(
-        background=SelloVectorial(contenido_qr, titulo, firmante, detalle),
+        background=SelloVectorial(contenido_qr, titulo, firmante, detalle, imagen_firma),
         background_layout=layout.SimpleBoxLayoutRule(
             x_align=layout.AxisAlignment.ALIGN_MIN,
             y_align=layout.AxisAlignment.ALIGN_MID,
@@ -764,6 +784,7 @@ async def firmar(
     tamano: str = Form("pequeno"),
     x: float | None = Form(None),
     y: float | None = Form(None),
+    firma_imagen: UploadFile | None = File(None),
     x_clave_acceso: str | None = Header(default=None),
     authorization: str | None = Header(default=None),
 ):
@@ -783,6 +804,13 @@ async def firmar(
     datos_cert = None
     if certificado is not None and certificado.filename:
         datos_cert = await _leer_limitado(certificado, MAX_CERT_BYTES, "certificado")
+    imagen_firma = None
+    if firma_imagen is not None and firma_imagen.filename:
+        datos_firma_mano = await _leer_limitado(firma_imagen, MAX_FIRMA_BYTES, "archivo de la firma")
+        try:
+            imagen_firma = await run_in_threadpool(firma_manuscrita.preparar, datos_firma_mano)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
     nombre_doc = _nombre_seguro(pdf.filename)
     # Código único y difícil de adivinar para el enlace de verificación del QR
     codigo = secrets.token_urlsafe(9) if registro.activo() else None
@@ -791,6 +819,7 @@ async def firmar(
         pdf_firmado, datos_firma = await run_in_threadpool(
             firmar_pdf, datos_pdf, nombre_doc, pagina, posicion, lugar, razon,
             datos_cert, contrasena, firmante_registrado, ANCHOS_SELLO[tamano], x, y, codigo,
+            imagen_firma,
         )
     except HTTPException:
         raise
