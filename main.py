@@ -150,7 +150,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ORIGENES_PERMITIDOS,
     allow_methods=["GET", "POST"],
-    allow_headers=["X-Clave-Acceso", "Authorization"],
+    allow_headers=["X-Clave-Acceso", "Authorization", "X-Enlace"],
     expose_headers=["Content-Disposition", "X-Firmante", "X-Tipo-Firma", "X-Codigo-Verificacion"],
 )
 

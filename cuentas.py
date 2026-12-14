@@ -9,12 +9,15 @@ Sin AUTH0_DOMAIN y AUTH0_CLIENT_ID las cuentas quedan apagadas.
 import base64
 import hashlib
 import hmac
+import io
 import os
 import re
+import secrets
 import time
 from datetime import datetime, timezone
 
 import jwt
+import qrcode
 from cryptography.fernet import Fernet
 from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import Response
@@ -30,6 +33,9 @@ _clientes_jwks: dict[str, jwt.PyJWKClient] = {}
 _codigos_fallidos: dict[str, list[float]] = {}
 _intentos: dict[str, list[float]] = {}
 MAX_FOTO_BYTES = 8 * 1024 * 1024
+# Enlaces del QR: código -> (vence, sub, correo). Solo en memoria
+_enlaces: dict[str, tuple[float, str, str]] = {}
+DURACION_ENLACE = 15 * 60
 MAX_INTENTOS = 6  # verificaciones con fotos por cuenta cada hora
 
 
@@ -283,6 +289,41 @@ def _limitar_intentos(sub: str) -> None:
     _intentos[sub] = recientes + [time.time()]
 
 
+def _cuenta_de_enlace(codigo: str) -> dict:
+    """La cuenta que creó el QR (solo sirve para subir sus fotos)."""
+    enlace = _enlaces.get(codigo)
+    if not enlace or enlace[0] < time.time():
+        raise HTTPException(401, "Este enlace ya no sirve. Genera otro QR en tu computadora.")
+    _, sub, correo = enlace
+    guardado = registro.buscar_usuario(sub) or {}
+    return {"sub": sub, "correo": correo, "nombre": guardado.get("nombre", ""),
+            "dni": guardado.get("dni", ""), "rol": guardado.get("rol", "usuario")}
+
+
+@rutas.post("/verificar-identidad/enlace")
+def crear_enlace(authorization: str | None = Header(default=None)):
+    cuenta = cuenta_actual(authorization)
+    if _modo() != PROPIA:
+        raise HTTPException(404, "La verificación con fotos no está activada.")
+    ahora = time.time()
+    for codigo, (vence, sub, _) in list(_enlaces.items()):
+        if vence < ahora or sub == cuenta["sub"]:  # un solo enlace vivo por cuenta
+            del _enlaces[codigo]
+    codigo = secrets.token_urlsafe(24)
+    _enlaces[codigo] = (ahora + DURACION_ENLACE, cuenta["sub"], cuenta["correo"])
+    base = os.environ.get("URL_PUBLICA", "https://firma-digital-app.vercel.app").rstrip("/")
+    imagen = io.BytesIO()
+    qrcode.make(f"{base}/celular#{codigo}", border=2).save(imagen, format="PNG")
+    return {"qr": "data:image/png;base64," + base64.b64encode(imagen.getvalue()).decode()}
+
+
+@rutas.get("/verificar-identidad/enlace")
+def ver_enlace(x_enlace: str | None = Header(default=None)):
+    cuenta = _cuenta_de_enlace(x_enlace or "")
+    return {"correo": cuenta["correo"], "tiene_datos": bool(cuenta["dni"]),
+            "con_nombre": _estado(cuenta).get("con_nombre", [])}
+
+
 @rutas.post("/verificar-identidad")
 def verificar_identidad(
     documento: UploadFile = File(...),
@@ -290,9 +331,10 @@ def verificar_identidad(
     numero: str = Form(""),
     nombre: str = Form(""),
     authorization: str | None = Header(default=None),
+    x_enlace: str | None = Header(default=None),
 ):
     """Verificación propia. Si todo coincide crea la cuenta y guarda las fotos cifradas."""
-    cuenta = cuenta_actual(authorization)
+    cuenta = _cuenta_de_enlace(x_enlace) if x_enlace else cuenta_actual(authorization)
     if _modo() != PROPIA:
         raise HTTPException(404, "La verificación con fotos no está activada.")
     if _estado(cuenta)["estado"] == "verificado":
@@ -300,8 +342,8 @@ def verificar_identidad(
     _limitar_intentos(cuenta["sub"])
 
     dni = cuenta["dni"] or numero.strip()
-    if not re.fullmatch(r"[0-9]{8,10}", dni):
-        raise HTTPException(400, "El DNI o cédula debe tener de 8 a 10 números.")
+    if not (cuenta["dni"] or re.fullmatch(r"[0-9]{8}|[0-9]{10}", dni)):
+        raise HTTPException(400, "Escribe tu DNI de Perú (8 números) o tu cédula de Ecuador (10 números).")
     if not cuenta["dni"] and registro.dni_en_uso(dni):
         raise HTTPException(409, "Ese documento ya está registrado en otra cuenta.")
 
@@ -343,6 +385,8 @@ def verificar_identidad(
             "dni": dni, "rol": "usuario", "creado": ahora,
         })
     registro.guardar_verificacion(cuenta["sub"], PROPIA, "verificado")
+    if x_enlace:
+        _enlaces.pop(x_enlace, None)  # el QR sirve una sola vez
     return {"estado": "verificado"}
 
 
