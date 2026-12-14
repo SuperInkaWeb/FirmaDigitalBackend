@@ -37,6 +37,8 @@ def _cargar() -> dict:
 
         opciones = onnxruntime.SessionOptions()
         opciones.enable_cpu_mem_arena = False  # no retener memoria entre análisis
+        opciones.intra_op_num_threads = 1  # el servidor tiene muy poco procesador
+        cv2.setNumThreads(1)
         _modelos.update(
             cv2=cv2,
             detector=cv2.FaceDetectorYN.create(str(CARPETA / "yunet.onnx"), "", (320, 320), 0.8),
@@ -46,7 +48,9 @@ def _cargar() -> dict:
             # Límite de 960 px: leer fotos más grandes gasta demasiada memoria
             lector=RapidOCR(params={"Global.log_level": "error", "Global.use_cls": False,
                                     "Det.limit_type": "max", "Det.limit_side_len": 960,
-                                    "Rec.rec_batch_num": 1}),
+                                    "Rec.rec_batch_num": 1,
+                                    "EngineConfig.onnxruntime.intra_op_num_threads": 1,
+                                    "EngineConfig.onnxruntime.inter_op_num_threads": 1}),
         )
     return _modelos
 
@@ -88,6 +92,8 @@ def _enderezar(imagen: np.ndarray):
         cara = _cara(girada)
         if cara is not None and (mejor[1] is None or cara[-1] > mejor[1][-1]):
             mejor = (girada, cara)
+            if cara[-1] >= 0.9:  # cara clara: no hace falta probar los demás giros
+                break
     return mejor
 
 
@@ -223,10 +229,28 @@ def leer_nombre(textos, cajas) -> str:
             partes = list(debajo(y, x, alto))[:2]
             apellidos, nombres = partes if len(partes) == 2 else ("", "")
             break
+    if not (nombres and apellidos) and "ECUADOR" in _solo_letras(" ".join(textos)):
+        # En la cédula anterior el rótulo de arriba suele encimarse y leerse mal:
+        # los apellidos y nombres son las dos líneas justo encima del lugar de nacimiento
+        for y, x, alto, texto in lineas:
+            if "LUGARDENAC" not in _solo_letras(texto):
+                continue
+            encima = [t for y2, x2, _, t in lineas
+                      if y - alto * 4 < y2 < y - alto * 0.3 and abs(x2 - x) < alto * 3
+                      and not es_rotulo(t) and re.fullmatch(r"[^\W\d_]+(?:[ '\-][^\W\d_]+)*", t)]
+            if len(encima) >= 2:
+                apellidos, nombres = encima[-2:]
+            break
     if not nombres or not apellidos:
         return ""
     completo = " ".join(f"{nombres} {apellidos}".split()).upper()
     return completo if 5 <= len(completo) <= 80 else ""
+
+
+def preparar() -> None:
+    """Carga los modelos por adelantado, para que la revisión tarde menos."""
+    with _turno:
+        _cargar()
 
 
 def revisar(documento: bytes, selfie: bytes, numero: str = "",
@@ -259,11 +283,14 @@ def revisar(documento: bytes, selfie: bytes, numero: str = "",
             atras, cara_atras = _enderezar(_leer(reverso))
             if cara_atras is not None and cara_atras[2] > cara_doc[2] * 0.6:
                 return "reverso_es_frente", datos
-            if len(m["lector"](atras).txts or []) < 3:
-                # También puede haber venido de lado, sin cara que sirva de guía
-                if len(m["lector"](np.ascontiguousarray(np.rot90(atras))).txts or []) < 3:
-                    return "reverso_ilegible", datos
-        leido = m["lector"](foto_doc)
+            def lineas(img):
+                return len(m["lector"](img, use_det=True, use_cls=False, use_rec=True).txts or [])
+
+            # Si salió de lado, sin cara que sirva de guía, se prueba girada
+            if lineas(atras) < 3 and lineas(np.ascontiguousarray(np.rot90(atras))) < 3:
+                return "reverso_ilegible", datos
+        # La biblioteca recuerda las opciones de la llamada anterior: se piden siempre
+        leido = m["lector"](foto_doc, use_det=True, use_cls=False, use_rec=True)
         textos = list(leido.txts or [])
         datos["numero"] = numero or leer_numero(textos)
         datos["nombre"] = leer_nombre(textos, leido.boxes if textos else [])

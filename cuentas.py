@@ -13,6 +13,7 @@ import io
 import os
 import re
 import secrets
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -307,6 +308,8 @@ def crear_enlace(authorization: str | None = Header(default=None)):
     for codigo, (vence, sub, _) in list(_enlaces.items()):
         if vence < ahora or sub == cuenta["sub"]:  # un solo enlace vivo por cuenta
             del _enlaces[codigo]
+    # Mientras la persona toma las fotos se van cargando los modelos
+    threading.Thread(target=identidad.preparar, daemon=True).start()
     codigo = secrets.token_urlsafe(24)
     _enlaces[codigo] = (ahora + DURACION_ENLACE, cuenta["sub"], cuenta["correo"])
     return {"codigo": codigo}
