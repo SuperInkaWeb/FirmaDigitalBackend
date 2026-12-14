@@ -25,8 +25,7 @@ def disponible(documento: str) -> bool:
     return bool(servicio and os.environ.get(servicio[1], "").strip())
 
 
-def comprobar(documento: str, nombre: str) -> bool | None:
-    """True si el nombre coincide, False si no, None si el número no aparece."""
+def _consultar(documento: str) -> dict | None:
     url, variable = SERVICIOS[len(documento)]
     pedido = urllib.request.Request(
         url + documento,
@@ -43,9 +42,27 @@ def comprobar(documento: str, nombre: str) -> bool | None:
         if error.code == 404 or (error.code == 400 and len(documento) == 10):
             return None
         raise
-    datos = cuerpo.get("data") or {}
     if not cuerpo.get("success"):
         raise ValueError("Respuesta sin datos")
+    return cuerpo.get("data") or {}
+
+
+def buscar_nombre(documento: str) -> str | None:
+    """Nombre registrado para ese número, o None si no se encuentra."""
+    datos = _consultar(documento)
+    if datos is None:
+        return None
+    if len(documento) == 8:
+        partes = [datos["nombres"], datos["apellido_paterno"], datos.get("apellido_materno") or ""]
+        return " ".join(" ".join(partes).split()).upper()
+    return " ".join(datos["nombre"].replace(",", " ").split()).upper()
+
+
+def comprobar(documento: str, nombre: str) -> bool | None:
+    """True si el nombre coincide, False si no, None si el número no aparece."""
+    datos = _consultar(documento)
+    if datos is None:
+        return None
 
     mias = _palabras(nombre)
     if len(documento) == 8:

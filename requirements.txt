@@ -7,3 +7,8 @@ tzdata
 cryptography==51.0.1
 psycopg[binary]==3.3.10
 PyJWT[crypto]==2.15.1
+# Verificación de identidad propia (foto del documento y selfie)
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+onnxruntime==1.32.0
+rapidocr==3.10.1

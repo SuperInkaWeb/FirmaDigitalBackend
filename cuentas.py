@@ -6,6 +6,8 @@ El DNI o cédula se puede comparar con el nombre (consulta_dni.py).
 Sin AUTH0_DOMAIN y AUTH0_CLIENT_ID las cuentas quedan apagadas.
 """
 
+import base64
+import hashlib
 import hmac
 import os
 import re
@@ -13,16 +15,22 @@ import time
 from datetime import datetime, timezone
 
 import jwt
-from fastapi import APIRouter, Form, Header, HTTPException
+from cryptography.fernet import Fernet
+from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
+from fastapi.responses import Response
 
 import consulta_dni
 import didit
+import identidad
 import registro
 
 rutas = APIRouter()
 
 _clientes_jwks: dict[str, jwt.PyJWKClient] = {}
 _codigos_fallidos: dict[str, list[float]] = {}
+_intentos: dict[str, list[float]] = {}
+MAX_FOTO_BYTES = 8 * 1024 * 1024
+MAX_INTENTOS = 6  # verificaciones con fotos por cuenta cada hora
 
 
 def _dueno() -> str:
@@ -104,7 +112,7 @@ def guardar_datos(
     authorization: str | None = Header(default=None),
 ):
     cuenta = cuenta_actual(authorization)
-    if _modo() == "selfie":
+    if _modo() != "consulta":
         raise HTTPException(403, "Tu nombre y documento salen de la verificación de identidad.")
     if cuenta["dni"]:
         raise HTTPException(409, "Tus datos ya están guardados y no se pueden cambiar.")
@@ -142,8 +150,19 @@ def hacerse_admin(codigo: str = Form(...), authorization: str | None = Header(de
 CONSULTA = "consulta"
 
 
+PROPIA = "propia"
+
+
+def _cifrador() -> Fernet:
+    clave = hashlib.sha256(os.environ["CLAVE_FOTOS"].strip().encode()).digest()
+    return Fernet(base64.urlsafe_b64encode(clave))
+
+
 def _modo() -> str:
-    """'selfie' (Didit: documento y selfie) si está configurado; si no, 'consulta'."""
+    """'propia' (fotos analizadas aquí) si hay CLAVE_FOTOS para cifrarlas;
+    'selfie' (Didit) si está configurado; si no, 'consulta'."""
+    if len(os.environ.get("CLAVE_FOTOS", "").strip()) >= 16:
+        return PROPIA
     configurado = all(os.environ.get(v, "").strip() for v in ("DIDIT_API_KEY", "DIDIT_WORKFLOW_ID"))
     return "selfie" if configurado else "consulta"
 
@@ -192,7 +211,7 @@ def _registrar_desde_documento(cuenta: dict, decision: dict) -> str:
 
 def exige_verificacion(cuenta: dict) -> bool:
     """Se exige verificar solo si hay con qué: Didit, o la consulta de su documento."""
-    return _modo() == "selfie" or consulta_dni.disponible(cuenta["dni"])
+    return _modo() != "consulta" or consulta_dni.disponible(cuenta["dni"])
 
 
 def puede_firmar(cuenta: dict) -> bool:
@@ -217,7 +236,14 @@ def _estado(cuenta: dict) -> dict:
             return {"estado": previa["estado"], "modo": modo}
         disponible = consulta_dni.disponible(cuenta["dni"])
         return {"estado": "sin_iniciar" if disponible else "no_disponible", "modo": modo}
-    if not previa or previa["session_id"] == CONSULTA:
+    if modo == PROPIA:
+        # Vale también lo verificado antes con Didit
+        verificado = bool(previa and previa["session_id"] != CONSULTA
+                          and previa["estado"] == "verificado")
+        return {"estado": "verificado" if verificado else "sin_iniciar", "modo": modo,
+                "con_nombre": [n for n in consulta_dni.SERVICIOS
+                               if consulta_dni.disponible("0" * n)]}
+    if not previa or previa["session_id"] in (CONSULTA, PROPIA):
         return {"estado": "sin_iniciar", "modo": modo}
     if previa["estado"] in ("verificado", "no_coincide", "duplicado", "sin_datos"):
         return {"estado": previa["estado"], "modo": modo}
@@ -250,9 +276,91 @@ def iniciar_verificacion(authorization: str | None = Header(default=None)):
     return {"url": sesion["url"]}
 
 
+def _limitar_intentos(sub: str) -> None:
+    recientes = [t for t in _intentos.get(sub, []) if time.time() - t < 3600]
+    if len(recientes) >= MAX_INTENTOS:
+        raise HTTPException(429, "Demasiados intentos. Prueba dentro de una hora.")
+    _intentos[sub] = recientes + [time.time()]
+
+
+@rutas.post("/verificar-identidad")
+def verificar_identidad(
+    documento: UploadFile = File(...),
+    selfie: UploadFile = File(...),
+    numero: str = Form(""),
+    nombre: str = Form(""),
+    authorization: str | None = Header(default=None),
+):
+    """Verificación propia. Si todo coincide crea la cuenta y guarda las fotos cifradas."""
+    cuenta = cuenta_actual(authorization)
+    if _modo() != PROPIA:
+        raise HTTPException(404, "La verificación con fotos no está activada.")
+    if _estado(cuenta)["estado"] == "verificado":
+        return {"estado": "verificado"}
+    _limitar_intentos(cuenta["sub"])
+
+    dni = cuenta["dni"] or numero.strip()
+    if not re.fullmatch(r"[0-9]{8,10}", dni):
+        raise HTTPException(400, "El DNI o cédula debe tener de 8 a 10 números.")
+    if not cuenta["dni"] and registro.dni_en_uso(dni):
+        raise HTTPException(409, "Ese documento ya está registrado en otra cuenta.")
+
+    nombre_oficial, escrito = cuenta["nombre"], ""
+    if not nombre_oficial and consulta_dni.disponible(dni):
+        try:
+            nombre_oficial = consulta_dni.buscar_nombre(dni)
+        except Exception:
+            raise HTTPException(502, "No se pudo consultar el documento. Intenta más tarde.")
+        if not nombre_oficial:
+            return {"estado": "no_encontrado"}
+    elif not nombre_oficial:
+        nombre_oficial = escrito = " ".join(nombre.split()).upper()
+        if not (5 <= len(escrito) <= 80 and re.fullmatch(r"[^\W\d_]+(?:[ '\-][^\W\d_]+)+", escrito)):
+            raise HTTPException(400, "Escribe tus nombres y apellidos, solo con letras.")
+
+    fotos = []
+    for archivo in (documento, selfie):
+        datos = archivo.file.read(MAX_FOTO_BYTES + 1)
+        if not datos or len(datos) > MAX_FOTO_BYTES:
+            raise HTTPException(413, "Cada foto debe pesar menos de 8 MB.")
+        fotos.append(datos)
+    try:
+        estado, _ = identidad.revisar(fotos[0], fotos[1], dni, escrito)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception:
+        raise HTTPException(502, "No se pudieron revisar las fotos. Intenta de nuevo.")
+    if estado != "verificado":
+        return {"estado": estado}
+
+    ahora = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    cifrador = _cifrador()
+    registro.guardar_fotos(cuenta["sub"], cifrador.encrypt(identidad.reducir(fotos[0])),
+                           cifrador.encrypt(identidad.reducir(fotos[1])), ahora)
+    if not cuenta["dni"]:
+        registro.guardar_usuario({
+            "sub": cuenta["sub"], "correo": cuenta["correo"], "nombre": nombre_oficial,
+            "dni": dni, "rol": "usuario", "creado": ahora,
+        })
+    registro.guardar_verificacion(cuenta["sub"], PROPIA, "verificado")
+    return {"estado": "verificado"}
+
+
+@rutas.get("/usuarios/foto")
+def ver_foto(correo: str, tipo: str, authorization: str | None = Header(default=None)):
+    """Solo administradores: foto del documento o selfie de una cuenta."""
+    if cuenta_actual(authorization)["rol"] != "admin":
+        raise HTTPException(403, "Solo un administrador puede ver las fotos.")
+    fotos = registro.buscar_fotos(correo.strip().lower())
+    if tipo not in ("documento", "selfie") or not fotos or _modo() != PROPIA:
+        raise HTTPException(404, "No hay fotos guardadas de esa cuenta.")
+    return Response(_cifrador().decrypt(fotos[tipo]), media_type="image/jpeg",
+                    headers={"Cache-Control": "no-store"})
+
+
 @rutas.post("/verificar-dni")
 def verificar_dni(authorization: str | None = Header(default=None)):
-    if _modo() == "selfie":
+    if _modo() != "consulta":
         raise HTTPException(404, "Usa la verificación con selfie.")
     estado = estado_verificacion(authorization)["estado"]
     if estado != "sin_iniciar":

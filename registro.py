@@ -53,6 +53,16 @@ CREATE TABLE IF NOT EXISTS verificaciones (
 )
 """
 
+# Fotos de documento y selfie de las cuentas verificadas, siempre cifradas
+_CREAR_FOTOS = """
+CREATE TABLE IF NOT EXISTS fotos (
+    sub       TEXT PRIMARY KEY,
+    documento BYTEA NOT NULL,
+    selfie    BYTEA NOT NULL,
+    creado    TEXT NOT NULL
+)
+"""
+
 _preparado = False
 
 
@@ -87,6 +97,7 @@ def _ejecutar(consulta: str, valores: tuple = (), una: bool = False, todas: bool
             cursor.execute(_CREAR_INDICE)
             cursor.execute(_CREAR_USUARIOS)
             cursor.execute(_CREAR_VERIFICACIONES)
+            cursor.execute(_CREAR_FOTOS)
             _preparado = True
         cursor.execute(_sql(consulta), valores)
         fila = cursor.fetchone() if una else cursor.fetchall() if todas else None
@@ -137,8 +148,10 @@ def dni_en_uso(dni: str) -> bool:
 
 def listar_usuarios() -> list[dict]:
     campos = ("correo", "nombre", "dni", "rol")
-    filas = _ejecutar(f"SELECT {', '.join(campos)} FROM usuarios ORDER BY creado", todas=True)
-    return [dict(zip(campos, f)) for f in filas]
+    filas = _ejecutar(
+        f"SELECT {', '.join(campos)}, EXISTS (SELECT 1 FROM fotos WHERE fotos.sub = usuarios.sub) "
+        "FROM usuarios ORDER BY creado", todas=True)
+    return [{**dict(zip(campos, f)), "fotos": bool(f[-1])} for f in filas]
 
 
 def cambiar_rol(correo: str, rol: str) -> None:
@@ -151,6 +164,22 @@ def guardar_verificacion(sub: str, session_id: str, estado: str) -> None:
         "ON CONFLICT (sub) DO UPDATE SET session_id = excluded.session_id, estado = excluded.estado",
         (sub, session_id, estado),
     )
+
+
+def guardar_fotos(sub: str, documento: bytes, selfie: bytes, creado: str) -> None:
+    _ejecutar(
+        "INSERT INTO fotos (sub, documento, selfie, creado) VALUES (%s, %s, %s, %s) "
+        "ON CONFLICT (sub) DO UPDATE SET documento = excluded.documento, "
+        "selfie = excluded.selfie, creado = excluded.creado",
+        (sub, documento, selfie, creado),
+    )
+
+
+def buscar_fotos(correo: str) -> dict | None:
+    fila = _ejecutar(
+        "SELECT f.documento, f.selfie FROM fotos f JOIN usuarios u ON u.sub = f.sub "
+        "WHERE u.correo = %s ORDER BY f.creado DESC", (correo,), una=True)
+    return {"documento": bytes(fila[0]), "selfie": bytes(fila[1])} if fila else None
 
 
 def buscar_verificacion(sub: str) -> dict | None:
