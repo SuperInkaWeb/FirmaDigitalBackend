@@ -79,6 +79,18 @@ def _cara(imagen: np.ndarray) -> np.ndarray | None:
     return None if caras is None else max(caras, key=lambda c: c[2] * c[3])
 
 
+def _enderezar(imagen: np.ndarray):
+    """El documento puede venir de lado o al revés: se prueban los cuatro giros y
+    se queda el que muestra la cara con más seguridad. Devuelve (imagen, cara)."""
+    mejor = (imagen, None)
+    for giros in range(4):
+        girada = np.ascontiguousarray(np.rot90(imagen, giros))
+        cara = _cara(girada)
+        if cara is not None and (mejor[1] is None or cara[-1] > mejor[1][-1]):
+            mejor = (girada, cara)
+    return mejor
+
+
 def _rasgos(imagen: np.ndarray, cara: np.ndarray) -> np.ndarray:
     caras = _modelos["caras"]
     return caras.feature(caras.alignCrop(imagen, cara)).copy()
@@ -175,6 +187,18 @@ def leer_nombre(textos, cajas) -> str:
         limpio = _solo_letras(texto)
         return any(r in limpio for r in ROTULOS)
 
+    def debajo(y, x, alto):
+        """Las líneas de solo letras que siguen justo debajo de un rótulo."""
+        limite = y + alto
+        for y2, x2, alto2, t2 in lineas:
+            if y2 < y + alto * 0.6 or abs(x2 - x) > alto * 4:
+                continue
+            if (y2 - limite > alto2 * 1.2 or es_rotulo(t2)
+                    or not re.fullmatch(r"[^\W\d_]+(?:[ '\-][^\W\d_]+)*", t2)):
+                return
+            yield t2
+            limite = y2 + alto2
+
     def valor(rotulos) -> str:
         partes = []
         for y, x, alto, texto in lineas:
@@ -187,18 +211,17 @@ def leer_nombre(textos, cajas) -> str:
             if despues and not es_rotulo(despues):
                 partes.append(despues)
                 continue
-            limite = y + alto
-            for y2, x2, alto2, t2 in lineas:
-                if y2 < y + alto * 0.6 or abs(x2 - x) > alto * 4:
-                    continue
-                if (y2 - limite > alto2 * 1.2 or es_rotulo(t2)
-                        or not re.fullmatch(r"[^\W\d_]+(?:[ '\-][^\W\d_]+)*", t2)):
-                    break
-                partes.append(t2)
-                limite = y2 + alto2
+            partes.extend(debajo(y, x, alto))
         return " ".join(partes)
 
     nombres, apellidos = valor(NOMBRES), valor(APELLIDOS)
+    # Cédula de Ecuador anterior: un solo rótulo, apellidos arriba y nombres abajo
+    for y, x, alto, texto in lineas:
+        limpio = _solo_letras(texto)
+        if "APELLIDOS" in limpio and "NOMBRES" in limpio:
+            partes = list(debajo(y, x, alto))[:2]
+            apellidos, nombres = partes if len(partes) == 2 else ("", "")
+            break
     if not nombres or not apellidos:
         return ""
     completo = " ".join(f"{nombres} {apellidos}".split()).upper()
@@ -218,7 +241,7 @@ def revisar(documento: bytes, selfie: bytes, numero: str = "",
         # Para la selfie se exige una cara grande: una persona de cerca
         if cara_yo is None or cara_yo[2] < foto_yo.shape[1] * 0.2:
             return "sin_cara_selfie", {}
-        cara_doc = _cara(foto_doc)
+        foto_doc, cara_doc = _enderezar(foto_doc)
         if cara_doc is None:
             return "sin_cara_documento", {}
         datos = {"real": round(_puntaje_real(foto_yo, cara_yo), 2)}
