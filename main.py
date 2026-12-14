@@ -769,6 +769,27 @@ def vista_sello(
                     headers={"Cache-Control": "no-store"})
 
 
+@app.post("/vista-firma")
+async def vista_firma(
+    request: Request,
+    firma_imagen: UploadFile = File(...),
+    x_clave_acceso: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+):
+    """La firma a mano ya recortada y sin fondo, tal como saldrá en el PDF.
+    Solo se procesa en memoria: no se guarda."""
+    identificar(request, x_clave_acceso, authorization)
+    datos = await _leer_limitado(firma_imagen, MAX_FIRMA_BYTES, "archivo de la firma")
+    try:
+        imagen = await run_in_threadpool(firma_manuscrita.preparar, datos)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    salida = io.BytesIO()
+    imagen.save(salida, format="PNG")
+    return Response(content=salida.getvalue(), media_type="image/png",
+                    headers={"Cache-Control": "no-store"})
+
+
 @app.post("/firmar")
 async def firmar(
     request: Request,
