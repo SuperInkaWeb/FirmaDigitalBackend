@@ -24,7 +24,6 @@ from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import Response
 
 import consulta_dni
-import didit
 import identidad
 import registro
 
@@ -166,58 +165,13 @@ def _cifrador() -> Fernet:
 
 
 def _modo() -> str:
-    """'propia' (fotos analizadas aquí) si hay CLAVE_FOTOS para cifrarlas;
-    'selfie' (Didit) si está configurado; si no, 'consulta'."""
-    if len(os.environ.get("CLAVE_FOTOS", "").strip()) >= 16:
-        return PROPIA
-    configurado = all(os.environ.get(v, "").strip() for v in ("DIDIT_API_KEY", "DIDIT_WORKFLOW_ID"))
-    return "selfie" if configurado else "consulta"
-
-
-def _estado_didit(decision: dict, dni: str) -> str:
-    estado = str(decision.get("status", "")).lower()
-    if estado == "approved":
-        documentos = decision.get("id_verifications") or [{}]
-        numero = re.sub(r"\D", "", str(documentos[0].get("document_number", "")))
-        # Un DNI de Perú puede traer un dígito verificador al final
-        return "verificado" if numero[:len(dni)] == dni and len(numero) <= len(dni) + 1 else "no_coincide"
-    if estado in ("declined", "expired", "kyc expired", "abandoned"):
-        return "rechazado"
-    return "en_revision" if estado == "in review" else "pendiente"
-
-
-def _datos_documento(decision: dict) -> tuple[str, str]:
-    """Nombre y número de documento leídos por Didit ('' si no se pueden usar)."""
-    doc = (decision.get("id_verifications") or [{}])[0]
-    numero = re.sub(r"\D", "", str(doc.get("document_number") or ""))
-    if str(doc.get("issuing_state", "")).upper() == "PER" and len(numero) == 9:
-        numero = numero[:8]  # el DNI de Perú trae un dígito verificador al final
-    nombre = str(doc.get("full_name") or f"{doc.get('first_name', '')} {doc.get('last_name', '')}")
-    nombre = " ".join(re.sub(r"[^\w '\-]|[\d_]", " ", nombre).split()).upper()
-    valido = re.fullmatch(r"[0-9]{8,10}", numero) and 5 <= len(nombre) <= 80
-    return (nombre, numero) if valido else ("", "")
-
-
-def _registrar_desde_documento(cuenta: dict, decision: dict) -> str:
-    """Crea la cuenta con los datos del documento verificado y devuelve el estado."""
-    nombre, dni = _datos_documento(decision)
-    if not dni:
-        return "sin_datos"
-    if registro.dni_en_uso(dni):
-        return "duplicado"
-    try:
-        registro.guardar_usuario({
-            "sub": cuenta["sub"], "correo": cuenta["correo"], "nombre": nombre, "dni": dni,
-            "rol": "usuario", "creado": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        })
-    except Exception:
-        if not registro.buscar_usuario(cuenta["sub"]):
-            raise
-    return "verificado"
+    """'propia' (fotos analizadas aquí) si hay CLAVE_FOTOS para cifrarlas; si no,
+    'consulta' (solo se compara el nombre con el número de documento)."""
+    return PROPIA if len(os.environ.get("CLAVE_FOTOS", "").strip()) >= 16 else "consulta"
 
 
 def exige_verificacion(cuenta: dict) -> bool:
-    """Se exige verificar solo si hay con qué: Didit, o la consulta de su documento."""
+    """Se exige verificar solo si hay con qué: las fotos, o la consulta de su documento."""
     return _modo() != "consulta" or consulta_dni.disponible(cuenta["dni"])
 
 
@@ -238,47 +192,15 @@ def estado_verificacion(authorization: str | None = Header(default=None)):
 def _estado(cuenta: dict) -> dict:
     modo = _modo()
     previa = registro.buscar_verificacion(cuenta["sub"])
-    if modo == "consulta":
-        if previa and previa["session_id"] == CONSULTA:
-            return {"estado": previa["estado"], "modo": modo}
-        disponible = consulta_dni.disponible(cuenta["dni"])
-        return {"estado": "sin_iniciar" if disponible else "no_disponible", "modo": modo}
     if modo == PROPIA:
-        # Vale también lo verificado antes con Didit
+        # Vale también lo verificado antes con el proveedor anterior
         verificado = bool(previa and previa["session_id"] != CONSULTA
                           and previa["estado"] == "verificado")
         return {"estado": "verificado" if verificado else "sin_iniciar", "modo": modo}
-    if not previa or previa["session_id"] in (CONSULTA, PROPIA):
-        return {"estado": "sin_iniciar", "modo": modo}
-    if previa["estado"] in ("verificado", "no_coincide", "duplicado", "sin_datos"):
+    if previa and previa["session_id"] == CONSULTA:
         return {"estado": previa["estado"], "modo": modo}
-    try:
-        decision = didit.consultar_decision(previa["session_id"])
-        if cuenta["dni"]:  # cuenta antigua, con datos escritos a mano
-            nuevo = _estado_didit(decision, cuenta["dni"])
-        elif str(decision.get("status", "")).lower() == "approved":
-            nuevo = _registrar_desde_documento(cuenta, decision)
-        else:
-            nuevo = _estado_didit(decision, "0")
-    except Exception:
-        return {"estado": previa["estado"], "modo": modo}
-    if nuevo != previa["estado"]:
-        registro.guardar_verificacion(cuenta["sub"], previa["session_id"], nuevo)
-    return {"estado": nuevo, "modo": modo}
-
-
-@rutas.post("/verificar-dni/iniciar")
-def iniciar_verificacion(authorization: str | None = Header(default=None)):
-    cuenta = cuenta_actual(authorization)
-    if _modo() != "selfie":
-        raise HTTPException(404, "La verificación con selfie no está activada.")
-    try:
-        volver_a = os.environ.get("URL_PUBLICA", "https://firma-digital-app.vercel.app").rstrip("/")
-        sesion = didit.crear_sesion(cuenta["sub"], volver_a)
-    except Exception:
-        raise HTTPException(502, "No se pudo iniciar la verificación. Intenta más tarde.")
-    registro.guardar_verificacion(cuenta["sub"], sesion["session_id"], "pendiente")
-    return {"url": sesion["url"]}
+    disponible = consulta_dni.disponible(cuenta["dni"])
+    return {"estado": "sin_iniciar" if disponible else "no_disponible", "modo": modo}
 
 
 def _limitar_intentos(sub: str) -> None:
@@ -411,7 +333,7 @@ def ver_foto(correo: str, tipo: str, authorization: str | None = Header(default=
 @rutas.post("/verificar-dni")
 def verificar_dni(authorization: str | None = Header(default=None)):
     if _modo() != "consulta":
-        raise HTTPException(404, "Usa la verificación con selfie.")
+        raise HTTPException(404, "Usa la verificación con fotos.")
     estado = estado_verificacion(authorization)["estado"]
     if estado != "sin_iniciar":
         return {"estado": estado}  # ya resuelto: no gasta otra consulta
