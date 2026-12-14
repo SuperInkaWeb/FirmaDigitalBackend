@@ -20,16 +20,21 @@ def preparar(datos: bytes) -> Image.Image:
         imagen = imagen.convert("RGBA")
     except Exception:
         raise ValueError("La firma debe ser una imagen PNG o JPG.")
-    imagen.thumbnail((900, 900))
+    imagen.thumbnail((1200, 1200))
+    transparente = imagen.getchannel("A").histogram()[0] > imagen.width * imagen.height / 2
     papel = Image.new("RGBA", imagen.size, "white")
     gris = Image.alpha_composite(papel, imagen).convert("L")
 
-    # Color del papel en cada zona (así las sombras de una foto no se pintan)
-    chica = gris.resize((max(1, gris.width // 6), max(1, gris.height // 6)), Image.BOX)
-    fondo = (chica.filter(ImageFilter.MaxFilter(7)).filter(ImageFilter.GaussianBlur(3))
-             .resize(gris.size, Image.BILINEAR))
-    oscuro = ImageChops.subtract(fondo, gris)  # cuánto más oscuro que el papel
-    trazo = oscuro.point(lambda v: 0 if v < 35 else min(255, (v - 35) * 4))
+    if transparente:
+        # Dibujada en la pantalla: ya viene sin fondo, se respetan sus bordes suaves
+        trazo = ImageOps.invert(gris).point(lambda v: min(255, v * 3 // 2))
+    else:
+        # Color del papel en cada zona (así las sombras de una foto no se pintan)
+        chica = gris.resize((max(1, gris.width // 6), max(1, gris.height // 6)), Image.BOX)
+        fondo = (chica.filter(ImageFilter.MaxFilter(7)).filter(ImageFilter.GaussianBlur(3))
+                 .resize(gris.size, Image.BILINEAR))
+        oscuro = ImageChops.subtract(fondo, gris)  # cuánto más oscuro que el papel
+        trazo = oscuro.point(lambda v: 0 if v < 35 else min(255, (v - 35) * 4))
 
     caja = trazo.getbbox()
     pintado = sum(trazo.histogram()[128:]) / (trazo.width * trazo.height)
