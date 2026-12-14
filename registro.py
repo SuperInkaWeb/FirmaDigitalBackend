@@ -63,6 +63,13 @@ CREATE TABLE IF NOT EXISTS fotos (
 )
 """
 
+_CREAR_REVERSOS = """
+CREATE TABLE IF NOT EXISTS fotos_reverso (
+    sub    TEXT PRIMARY KEY,
+    imagen BYTEA NOT NULL
+)
+"""
+
 _preparado = False
 
 
@@ -98,6 +105,7 @@ def _ejecutar(consulta: str, valores: tuple = (), una: bool = False, todas: bool
             cursor.execute(_CREAR_USUARIOS)
             cursor.execute(_CREAR_VERIFICACIONES)
             cursor.execute(_CREAR_FOTOS)
+            cursor.execute(_CREAR_REVERSOS)
             _preparado = True
         cursor.execute(_sql(consulta), valores)
         fila = cursor.fetchone() if una else cursor.fetchall() if todas else None
@@ -166,7 +174,10 @@ def guardar_verificacion(sub: str, session_id: str, estado: str) -> None:
     )
 
 
-def guardar_fotos(sub: str, documento: bytes, selfie: bytes, creado: str) -> None:
+def guardar_fotos(sub: str, documento: bytes, reverso: bytes, selfie: bytes, creado: str) -> None:
+    _ejecutar(
+        "INSERT INTO fotos_reverso (sub, imagen) VALUES (%s, %s) "
+        "ON CONFLICT (sub) DO UPDATE SET imagen = excluded.imagen", (sub, reverso))
     _ejecutar(
         "INSERT INTO fotos (sub, documento, selfie, creado) VALUES (%s, %s, %s, %s) "
         "ON CONFLICT (sub) DO UPDATE SET documento = excluded.documento, "
@@ -177,9 +188,15 @@ def guardar_fotos(sub: str, documento: bytes, selfie: bytes, creado: str) -> Non
 
 def buscar_fotos(correo: str) -> dict | None:
     fila = _ejecutar(
-        "SELECT f.documento, f.selfie FROM fotos f JOIN usuarios u ON u.sub = f.sub "
+        "SELECT f.documento, f.selfie, r.imagen FROM fotos f JOIN usuarios u ON u.sub = f.sub "
+        "LEFT JOIN fotos_reverso r ON r.sub = f.sub "
         "WHERE u.correo = %s ORDER BY f.creado DESC", (correo,), una=True)
-    return {"documento": bytes(fila[0]), "selfie": bytes(fila[1])} if fila else None
+    if not fila:
+        return None
+    fotos = {"documento": bytes(fila[0]), "selfie": bytes(fila[1])}
+    if fila[2] is not None:
+        fotos["reverso"] = bytes(fila[2])
+    return fotos
 
 
 def buscar_verificacion(sub: str) -> dict | None:

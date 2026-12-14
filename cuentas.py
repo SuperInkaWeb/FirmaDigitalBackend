@@ -328,6 +328,7 @@ def ver_enlace(x_enlace: str | None = Header(default=None)):
 def verificar_identidad(
     documento: UploadFile = File(...),
     selfie: UploadFile = File(...),
+    reverso: UploadFile = File(...),
     numero: str = Form(""),
     nombre: str = Form(""),
     authorization: str | None = Header(default=None),
@@ -350,13 +351,13 @@ def verificar_identidad(
         raise HTTPException(400, "Escribe tus nombres y apellidos, solo con letras.")
 
     fotos = []
-    for archivo in (documento, selfie):
+    for archivo in (documento, selfie, reverso):
         datos = archivo.file.read(MAX_FOTO_BYTES + 1)
         if not datos or len(datos) > MAX_FOTO_BYTES:
             raise HTTPException(413, "Cada foto debe pesar menos de 8 MB.")
         fotos.append(datos)
     try:
-        estado, leido = identidad.revisar(fotos[0], fotos[1], dni, escrito)
+        estado, leido = identidad.revisar(fotos[0], fotos[1], dni, escrito, fotos[2])
     except ValueError as e:
         raise HTTPException(400, str(e))
     except Exception:
@@ -381,8 +382,8 @@ def verificar_identidad(
 
     ahora = datetime.now(timezone.utc).isoformat(timespec="seconds")
     cifrador = _cifrador()
-    registro.guardar_fotos(cuenta["sub"], cifrador.encrypt(identidad.reducir(fotos[0])),
-                           cifrador.encrypt(identidad.reducir(fotos[1])), ahora)
+    frente, cara, atras = (cifrador.encrypt(identidad.reducir(f)) for f in fotos)
+    registro.guardar_fotos(cuenta["sub"], frente, atras, cara, ahora)
     if not cuenta["dni"]:
         registro.guardar_usuario({
             "sub": cuenta["sub"], "correo": cuenta["correo"], "nombre": nombre_oficial,
@@ -398,7 +399,7 @@ def ver_foto(correo: str, tipo: str, authorization: str | None = Header(default=
     if cuenta_actual(authorization)["rol"] != "admin":
         raise HTTPException(403, "Solo un administrador puede ver las fotos.")
     fotos = registro.buscar_fotos(correo.strip().lower())
-    if tipo not in ("documento", "selfie") or not fotos or _modo() != PROPIA:
+    if not fotos or tipo not in fotos or _modo() != PROPIA:
         raise HTTPException(404, "No hay fotos guardadas de esa cuenta.")
     return Response(_cifrador().decrypt(fotos[tipo]), media_type="image/jpeg",
                     headers={"Cache-Control": "no-store"})

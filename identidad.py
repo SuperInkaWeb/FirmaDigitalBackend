@@ -191,7 +191,8 @@ def leer_nombre(textos, cajas) -> str:
         """Las líneas de solo letras que siguen justo debajo de un rótulo."""
         limite = y + alto
         for y2, x2, alto2, t2 in lineas:
-            if y2 < y + alto * 0.6 or abs(x2 - x) > alto * 4:
+            # Se compara el centro: las cajas del rótulo y del valor se enciman
+            if y2 + alto2 / 2 < y + alto * 0.9 or abs(x2 - x) > alto * 4:
                 continue
             if (y2 - limite > alto2 * 1.2 or es_rotulo(t2)
                     or not re.fullmatch(r"[^\W\d_]+(?:[ '\-][^\W\d_]+)*", t2)):
@@ -229,17 +230,18 @@ def leer_nombre(textos, cajas) -> str:
 
 
 def revisar(documento: bytes, selfie: bytes, numero: str = "",
-            nombre_escrito: str = "") -> tuple[str, dict]:
+            nombre_escrito: str = "", reverso: bytes | None = None) -> tuple[str, dict]:
     """Devuelve (estado, datos). Si no llega el número, se lee del documento;
     datos trae "numero" y "nombre" leídos. Estados: verificado, sin_cara_documento,
     sin_cara_selfie, selfie_falsa, rostro_distinto, numero_no_visible,
+    reverso_es_frente, reverso_ilegible,
     numero_no_leido y nombre_no_visible (solo si lo escribió la persona)."""
     with _turno:
         m = _cargar()
         foto_doc, foto_yo = _leer(documento), _leer(selfie)
-        cara_yo = _cara(foto_yo)
+        foto_yo, cara_yo = _enderezar(foto_yo)  # por si el celular estaba girado
         # Para la selfie se exige una cara grande: una persona de cerca
-        if cara_yo is None or cara_yo[2] < foto_yo.shape[1] * 0.2:
+        if cara_yo is None or cara_yo[2] < min(foto_yo.shape[:2]) * 0.2:
             return "sin_cara_selfie", {}
         foto_doc, cara_doc = _enderezar(foto_doc)
         if cara_doc is None:
@@ -252,6 +254,15 @@ def revisar(documento: bytes, selfie: bytes, numero: str = "",
             m["cv2"].FaceRecognizerSF_FR_COSINE)), 3)
         if datos["parecido"] < PARECIDO_MINIMO:
             return "rostro_distinto", datos
+        if reverso is not None:
+            # La parte de atrás: sin una cara grande y con texto que se pueda leer
+            atras, cara_atras = _enderezar(_leer(reverso))
+            if cara_atras is not None and cara_atras[2] > cara_doc[2] * 0.6:
+                return "reverso_es_frente", datos
+            if len(m["lector"](atras).txts or []) < 3:
+                # También puede haber venido de lado, sin cara que sirva de guía
+                if len(m["lector"](np.ascontiguousarray(np.rot90(atras))).txts or []) < 3:
+                    return "reverso_ilegible", datos
         leido = m["lector"](foto_doc)
         textos = list(leido.txts or [])
         datos["numero"] = numero or leer_numero(textos)
