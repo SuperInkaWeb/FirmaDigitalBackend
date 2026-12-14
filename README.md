@@ -87,3 +87,12 @@ La verificación de identidad usa cerca de 450 MB de memoria: se necesitan al me
 | `POST /verificar-pdf` | Comprueba las firmas de un PDF |
 | `GET /registro/{codigo}` | Consulta una firma registrada |
 | `GET /usuarios`, `POST /usuarios/rol`, `GET /usuarios/foto` | Solo administradores |
+
+## Copia de seguridad de la base de datos
+
+```bash
+python respaldo.py guardar copia.sql      # crea la copia
+python respaldo.py restaurar copia.sql    # agrega las filas en otra base
+```
+
+El programa pide la cadena de conexión y no la muestra. La copia contiene datos personales: **no subirla a GitHub**. Para leer las fotos se necesita la misma `CLAVE_FOTOS`.
