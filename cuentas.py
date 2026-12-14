@@ -309,17 +309,19 @@ def crear_enlace(authorization: str | None = Header(default=None)):
             del _enlaces[codigo]
     codigo = secrets.token_urlsafe(24)
     _enlaces[codigo] = (ahora + DURACION_ENLACE, cuenta["sub"], cuenta["correo"])
-    base = os.environ.get("URL_PUBLICA", "https://firma-digital-app.vercel.app").rstrip("/")
-    imagen = io.BytesIO()
-    qrcode.make(f"{base}/celular#{codigo}", border=2).save(imagen, format="PNG")
-    return {"qr": "data:image/png;base64," + base64.b64encode(imagen.getvalue()).decode()}
+    return {"codigo": codigo}
 
 
 @rutas.get("/verificar-identidad/enlace")
 def ver_enlace(x_enlace: str | None = Header(default=None)):
     cuenta = _cuenta_de_enlace(x_enlace or "")
+    base = os.environ.get("URL_PUBLICA", "https://firma-digital-app.vercel.app").rstrip("/")
+    imagen = io.BytesIO()
+    # El QR lleva a la misma página en el celular
+    qrcode.make(f"{base}/verificacion?desde=qr#{x_enlace}", border=2).save(imagen, format="PNG")
     return {"correo": cuenta["correo"], "tiene_datos": bool(cuenta["dni"]),
-            "estado": _estado(cuenta)["estado"]}
+            "estado": _estado(cuenta)["estado"],
+            "qr": "data:image/png;base64," + base64.b64encode(imagen.getvalue()).decode()}
 
 
 @rutas.post("/verificar-identidad")
@@ -387,8 +389,6 @@ def verificar_identidad(
             "dni": dni, "rol": "usuario", "creado": ahora,
         })
     registro.guardar_verificacion(cuenta["sub"], PROPIA, "verificado")
-    if x_enlace:
-        _enlaces.pop(x_enlace, None)  # el QR sirve una sola vez
     return {"estado": "verificado"}
 
 
