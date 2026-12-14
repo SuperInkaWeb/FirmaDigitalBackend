@@ -123,11 +123,94 @@ def contiene_nombre(textos, nombre: str) -> bool:
     return all(_solo_letras(p) in todo for p in nombre.split() if len(p) > 2)
 
 
-def revisar(documento: bytes, selfie: bytes, numero: str,
+# ---------------------------------------------------------------------------
+# Lectura del número y el nombre del documento (cédula de Ecuador o DNI de Perú)
+# ---------------------------------------------------------------------------
+
+APELLIDOS = ("PRIMERAPELLIDO", "SEGUNDOAPELLIDO", "APELLIDOPATERNO", "APELLIDOMATERNO", "APELLIDOS")
+NOMBRES = ("PRENOMBRES", "NOMBRES")
+# Otras palabras impresas que nunca son parte de un nombre
+ROTULOS = ("APELLIDO", "NOMBRE", "NACIONALIDAD", "FECHA", "SEXO", "LUGAR", "FIRMA", "REPUBLICA",
+           "CEDULA", "IDENTIDAD", "DOCUMENTO", "REGISTRO", "CONDICION", "CIUDADANIA", "ESTADO",
+           "CIVIL", "UBIGEO", "NACIONAL", "DIRECCION", "VENCIMIENTO", "EMISION")
+
+
+def _cedula_valida(n: str) -> bool:
+    """Dígito verificador de la cédula de Ecuador."""
+    if len(n) != 10 or not (1 <= int(n[:2]) <= 24 or n[:2] == "30") or n[2] > "5":
+        return False
+    suma = sum(d * 2 - 9 if d * 2 > 9 else d * 2 for d in map(int, n[0:9:2])) + sum(map(int, n[1:8:2]))
+    return (10 - suma % 10) % 10 == int(n[9])
+
+
+def leer_numero(textos) -> str:
+    """El número de cédula o DNI que aparece en el documento ('' si no está claro)."""
+    peru = "PERU" in _solo_letras(" ".join(textos))
+    for texto in textos:
+        if not peru:
+            for grupo in re.findall(r"(?<!\d)\d{9}[ \-]?\d(?!\d)", texto):
+                numero = re.sub(r"\D", "", grupo)
+                if _cedula_valida(numero):
+                    return numero
+    if peru:
+        # Con dígito verificador (12345678-9) o los 8 seguidos; las fechas llevan espacios
+        for patron in (r"(?<!\d)(\d{8}) ?- ?\d(?!\d)", r"(?<!\d)(\d{8})(?!\d)"):
+            for texto in textos:
+                hallado = re.search(patron, texto)
+                if hallado:
+                    return hallado.group(1)
+    return ""
+
+
+def leer_nombre(textos, cajas) -> str:
+    """Nombres y apellidos según los rótulos impresos: el valor está al lado o
+    justo debajo de cada rótulo. '' si no se encuentran ambos."""
+    lineas = []
+    for texto, caja in zip(textos, cajas):
+        xs, ys = [float(p[0]) for p in caja], [float(p[1]) for p in caja]
+        lineas.append((min(ys), min(xs), max(ys) - min(ys), texto.strip()))
+    lineas.sort()
+
+    def es_rotulo(texto: str) -> bool:
+        limpio = _solo_letras(texto)
+        return any(r in limpio for r in ROTULOS)
+
+    def valor(rotulos) -> str:
+        partes = []
+        for y, x, alto, texto in lineas:
+            limpio = _solo_letras(texto)
+            rotulo = next((r for r in rotulos if r in limpio), None)
+            # PRENOMBRES contiene NOMBRE; un rótulo de apellido no vale como nombre
+            if not rotulo or (rotulos is NOMBRES and "APELLIDO" in limpio):
+                continue
+            despues = texto.split(":", 1)[1].strip() if ":" in texto else ""
+            if despues and not es_rotulo(despues):
+                partes.append(despues)
+                continue
+            limite = y + alto
+            for y2, x2, alto2, t2 in lineas:
+                if y2 < y + alto * 0.6 or abs(x2 - x) > alto * 4:
+                    continue
+                if (y2 - limite > alto2 * 1.2 or es_rotulo(t2)
+                        or not re.fullmatch(r"[^\W\d_]+(?:[ '\-][^\W\d_]+)*", t2)):
+                    break
+                partes.append(t2)
+                limite = y2 + alto2
+        return " ".join(partes)
+
+    nombres, apellidos = valor(NOMBRES), valor(APELLIDOS)
+    if not nombres or not apellidos:
+        return ""
+    completo = " ".join(f"{nombres} {apellidos}".split()).upper()
+    return completo if 5 <= len(completo) <= 80 else ""
+
+
+def revisar(documento: bytes, selfie: bytes, numero: str = "",
             nombre_escrito: str = "") -> tuple[str, dict]:
-    """Devuelve (estado, puntajes). Estados: verificado, sin_cara_documento,
+    """Devuelve (estado, datos). Si no llega el número, se lee del documento;
+    datos trae "numero" y "nombre" leídos. Estados: verificado, sin_cara_documento,
     sin_cara_selfie, selfie_falsa, rostro_distinto, numero_no_visible,
-    nombre_no_visible (solo si el nombre lo escribió la persona)."""
+    numero_no_leido y nombre_no_visible (solo si lo escribió la persona)."""
     with _turno:
         m = _cargar()
         foto_doc, foto_yo = _leer(documento), _leer(selfie)
@@ -138,17 +221,22 @@ def revisar(documento: bytes, selfie: bytes, numero: str,
         cara_doc = _cara(foto_doc)
         if cara_doc is None:
             return "sin_cara_documento", {}
-        puntajes = {"real": round(_puntaje_real(foto_yo, cara_yo), 2)}
-        if puntajes["real"] < 0:
-            return "selfie_falsa", puntajes
-        puntajes["parecido"] = round(float(m["caras"].match(
+        datos = {"real": round(_puntaje_real(foto_yo, cara_yo), 2)}
+        if datos["real"] < 0:
+            return "selfie_falsa", datos
+        datos["parecido"] = round(float(m["caras"].match(
             _rasgos(foto_doc, cara_doc), _rasgos(foto_yo, cara_yo),
             m["cv2"].FaceRecognizerSF_FR_COSINE)), 3)
-        if puntajes["parecido"] < PARECIDO_MINIMO:
-            return "rostro_distinto", puntajes
-        textos = m["lector"](foto_doc).txts or []
-        if not contiene_numero(textos, numero):
-            return "numero_no_visible", puntajes
+        if datos["parecido"] < PARECIDO_MINIMO:
+            return "rostro_distinto", datos
+        leido = m["lector"](foto_doc)
+        textos = list(leido.txts or [])
+        datos["numero"] = numero or leer_numero(textos)
+        datos["nombre"] = leer_nombre(textos, leido.boxes if textos else [])
+        if not datos["numero"]:
+            return "numero_no_leido", datos
+        if not contiene_numero(textos, datos["numero"]):
+            return "numero_no_visible", datos
         if nombre_escrito and not contiene_nombre(textos, nombre_escrito):
-            return "nombre_no_visible", puntajes
-        return "verificado", puntajes
+            return "nombre_no_visible", datos
+        return "verificado", datos

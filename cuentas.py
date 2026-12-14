@@ -246,9 +246,7 @@ def _estado(cuenta: dict) -> dict:
         # Vale también lo verificado antes con Didit
         verificado = bool(previa and previa["session_id"] != CONSULTA
                           and previa["estado"] == "verificado")
-        return {"estado": "verificado" if verificado else "sin_iniciar", "modo": modo,
-                "con_nombre": [n for n in consulta_dni.SERVICIOS
-                               if consulta_dni.disponible("0" * n)]}
+        return {"estado": "verificado" if verificado else "sin_iniciar", "modo": modo}
     if not previa or previa["session_id"] in (CONSULTA, PROPIA):
         return {"estado": "sin_iniciar", "modo": modo}
     if previa["estado"] in ("verificado", "no_coincide", "duplicado", "sin_datos"):
@@ -321,7 +319,7 @@ def crear_enlace(authorization: str | None = Header(default=None)):
 def ver_enlace(x_enlace: str | None = Header(default=None)):
     cuenta = _cuenta_de_enlace(x_enlace or "")
     return {"correo": cuenta["correo"], "tiene_datos": bool(cuenta["dni"]),
-            "con_nombre": _estado(cuenta).get("con_nombre", [])}
+            "estado": _estado(cuenta)["estado"]}
 
 
 @rutas.post("/verificar-identidad")
@@ -341,24 +339,13 @@ def verificar_identidad(
         return {"estado": "verificado"}
     _limitar_intentos(cuenta["sub"])
 
+    # El número y el nombre salen del documento; solo si no se leen, se escriben
     dni = cuenta["dni"] or numero.strip()
-    if not (cuenta["dni"] or re.fullmatch(r"[0-9]{8}|[0-9]{10}", dni)):
+    if not cuenta["dni"] and dni and not re.fullmatch(r"[0-9]{8}|[0-9]{10}", dni):
         raise HTTPException(400, "Escribe tu DNI de Perú (8 números) o tu cédula de Ecuador (10 números).")
-    if not cuenta["dni"] and registro.dni_en_uso(dni):
-        raise HTTPException(409, "Ese documento ya está registrado en otra cuenta.")
-
-    nombre_oficial, escrito = cuenta["nombre"], ""
-    if not nombre_oficial and consulta_dni.disponible(dni):
-        try:
-            nombre_oficial = consulta_dni.buscar_nombre(dni)
-        except Exception:
-            raise HTTPException(502, "No se pudo consultar el documento. Intenta más tarde.")
-        if not nombre_oficial:
-            return {"estado": "no_encontrado"}
-    elif not nombre_oficial:
-        nombre_oficial = escrito = " ".join(nombre.split()).upper()
-        if not (5 <= len(escrito) <= 80 and re.fullmatch(r"[^\W\d_]+(?:[ '\-][^\W\d_]+)+", escrito)):
-            raise HTTPException(400, "Escribe tus nombres y apellidos, solo con letras.")
+    escrito = "" if cuenta["nombre"] else " ".join(nombre.split()).upper()
+    if escrito and not (5 <= len(escrito) <= 80 and re.fullmatch(r"[^\W\d_]+(?:[ '\-][^\W\d_]+)+", escrito)):
+        raise HTTPException(400, "Escribe tus nombres y apellidos, solo con letras.")
 
     fotos = []
     for archivo in (documento, selfie):
@@ -367,13 +354,28 @@ def verificar_identidad(
             raise HTTPException(413, "Cada foto debe pesar menos de 8 MB.")
         fotos.append(datos)
     try:
-        estado, _ = identidad.revisar(fotos[0], fotos[1], dni, escrito)
+        estado, leido = identidad.revisar(fotos[0], fotos[1], dni, escrito)
     except ValueError as e:
         raise HTTPException(400, str(e))
     except Exception:
         raise HTTPException(502, "No se pudieron revisar las fotos. Intenta de nuevo.")
     if estado != "verificado":
         return {"estado": estado}
+
+    dni = leido["numero"]
+    if not cuenta["dni"] and registro.dni_en_uso(dni):
+        raise HTTPException(409, "Ese documento ya está registrado en otra cuenta.")
+    nombre_oficial = cuenta["nombre"]
+    if not nombre_oficial and consulta_dni.disponible(dni):
+        try:
+            nombre_oficial = consulta_dni.buscar_nombre(dni)
+        except Exception:
+            raise HTTPException(502, "No se pudo consultar el documento. Intenta más tarde.")
+        if not nombre_oficial:
+            return {"estado": "no_encontrado"}
+    nombre_oficial = nombre_oficial or escrito or leido["nombre"]
+    if not nombre_oficial:
+        return {"estado": "nombre_no_leido", "numero": dni}
 
     ahora = datetime.now(timezone.utc).isoformat(timespec="seconds")
     cifrador = _cifrador()
