@@ -2,7 +2,7 @@
 
 Servidor de Firma App: firma documentos PDF, verifica firmas y comprueba la identidad de los usuarios.
 
-Frontend: https://github.com/SuperInkaWeb/FrimaDigitalFrontend
+Frontend: https://github.com/SuperInkaWeb/FirmaDigitalAboghub
 
 ## Tecnologías
 
@@ -40,7 +40,6 @@ Para comprobar que funciona: abrir http://127.0.0.1:8000/salud
 | `DATABASE_URL` | Sí en producción | Conexión a PostgreSQL |
 | `AUTH0_DOMAIN`, `AUTH0_CLIENT_ID` | Sí | Inicio de sesión |
 | `SUPER_ADMIN_EMAIL` | Sí | Administrador principal |
-| `CODIGO_ADMIN` | Sí | Código para crear más administradores |
 | `CLAVE_FOTOS` | Sí | Activa la verificación de identidad y cifra las fotos |
 | `MOSTRAR_DOCS` | No | `1` muestra `/docs` |
 | `FACTILIZA_TOKEN`, `DATACIL_TOKEN` | No | Consulta de nombre por documento |
@@ -78,7 +77,6 @@ La verificación de identidad usa cerca de 450 MB de memoria: se necesitan al me
 |---|---|
 | `GET /salud` | Estado del servidor |
 | `GET /yo`, `POST /yo` | Datos de la cuenta |
-| `POST /yo/admin` | Hacerse administrador con el código |
 | `POST /verificar-identidad/enlace` | Crea el enlace para tomar las fotos |
 | `POST /verificar-identidad` | Revisa documento y selfie |
 | `GET /verificar-identidad/enlace` | Datos del enlace y su código QR |

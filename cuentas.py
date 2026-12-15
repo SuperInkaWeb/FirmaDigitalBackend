@@ -1,14 +1,13 @@
 """Cuentas con Auth0: inicio de sesión, roles y datos del usuario (nombre y DNI).
 
-Roles: admin y usuario. Es admin quien escribe CODIGO_ADMIN; el correo de
-SUPER_ADMIN_EMAIL (el dueño) lo es siempre y nadie se lo puede quitar.
+Roles: admin y usuario. Todos entran como usuario; el correo de SUPER_ADMIN_EMAIL (el dueño)
+es admin siempre y nadie se lo puede quitar, y un admin puede cambiar el rol de los demás.
 El DNI o cédula se puede comparar con el nombre (consulta_dni.py).
 Sin AUTH0_DOMAIN y AUTH0_CLIENT_ID las cuentas quedan apagadas.
 """
 
 import base64
 import hashlib
-import hmac
 import io
 import os
 import re
@@ -30,7 +29,6 @@ import registro
 rutas = APIRouter()
 
 _clientes_jwks: dict[str, jwt.PyJWKClient] = {}
-_codigos_fallidos: dict[str, list[float]] = {}
 _intentos: dict[str, list[float]] = {}
 MAX_FOTO_BYTES = 8 * 1024 * 1024
 # Enlaces del QR: código -> (vence, sub, correo). Solo en memoria
@@ -41,19 +39,6 @@ MAX_INTENTOS = 6  # verificaciones con fotos por cuenta cada hora
 
 def _dueno() -> str:
     return os.environ.get("SUPER_ADMIN_EMAIL", "").strip().lower()
-
-
-def _comprobar_codigo(sub: str, codigo: str) -> None:
-    """Falla si el código de administrador no es el correcto (5 intentos por hora)."""
-    esperado = os.environ.get("CODIGO_ADMIN", "").strip()
-    if len(esperado) < 8:
-        raise HTTPException(403, "El registro de administradores no está activado.")
-    fallos = [t for t in _codigos_fallidos.get(sub, []) if time.time() - t < 3600]
-    if len(fallos) >= 5:
-        raise HTTPException(429, "Demasiados intentos. Prueba dentro de una hora.")
-    if not hmac.compare_digest(codigo.strip().encode(), esperado.encode()):
-        _codigos_fallidos[sub] = fallos + [time.time()]
-        raise HTTPException(403, "El código de administrador no es correcto.")
 
 
 def _config() -> tuple[str, str]:
@@ -114,7 +99,6 @@ def ver_cuenta(authorization: str | None = Header(default=None)):
 def guardar_datos(
     nombre: str = Form(...),
     dni: str = Form(...),
-    codigo: str = Form(""),
     authorization: str | None = Header(default=None),
 ):
     cuenta = cuenta_actual(authorization)
@@ -130,26 +114,12 @@ def guardar_datos(
         raise HTTPException(400, "El DNI o cédula debe tener de 8 a 10 números.")
     if registro.dni_en_uso(dni):
         raise HTTPException(409, "Ese DNI ya está registrado en otra cuenta.")
-    rol = "usuario"
-    if codigo:
-        _comprobar_codigo(cuenta["sub"], codigo)
-        rol = "admin"
     registro.guardar_usuario({
         "sub": cuenta["sub"], "correo": cuenta["correo"], "nombre": nombre, "dni": dni,
-        "rol": rol, "creado": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "rol": "usuario", "creado": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     })
     return _publico({**cuenta, "nombre": nombre, "dni": dni,
-                     "rol": "admin" if cuenta["rol"] == "admin" else rol})
-
-
-@rutas.post("/yo/admin")
-def hacerse_admin(codigo: str = Form(...), authorization: str | None = Header(default=None)):
-    cuenta = cuenta_actual(authorization)
-    if not cuenta["dni"]:
-        raise HTTPException(403, "Primero registra tu nombre y DNI.")
-    _comprobar_codigo(cuenta["sub"], codigo)
-    registro.cambiar_rol(cuenta["correo"], "admin")
-    return _publico({**cuenta, "rol": "admin"})
+                     "rol": "admin" if cuenta["rol"] == "admin" else "usuario"})
 
 
 # Marca en la tabla: descarta resultados guardados con otro proveedor
