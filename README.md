@@ -34,7 +34,6 @@ Para comprobar que funciona: abrir http://127.0.0.1:8000/salud
 
 | Variable | Obligatoria | Para qué |
 |---|---|---|
-| `CLAVE_ACCESO` | Sí | Clave de acceso cuando no hay cuentas |
 | `ORIGENES_PERMITIDOS` | Sí | Dirección del frontend (CORS) |
 | `URL_PUBLICA` | Sí | Dirección del frontend que va en el QR |
 | `DATABASE_URL` | Sí en producción | Conexión a PostgreSQL |
@@ -43,7 +42,6 @@ Para comprobar que funciona: abrir http://127.0.0.1:8000/salud
 | `CLAVE_FOTOS` | Sí | Activa la verificación de identidad y cifra las fotos |
 | `MOSTRAR_DOCS` | No | `1` muestra `/docs` |
 | `FACTILIZA_TOKEN`, `DATACIL_TOKEN` | No | Consulta de nombre por documento |
-| `FIRMANTES` | No | Firmantes con clave personal |
 
 Las claves reales van solo en el archivo `.env` o en el panel del servidor. Nunca en GitHub.
 

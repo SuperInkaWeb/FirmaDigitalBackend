@@ -5,9 +5,9 @@ Dos formas de firmar un PDF:
 
 1. Con certificado digital real (.p12 / .pfx) que sube quien firma.
    La validez viene del certificado (entidad certificadora acreditada).
-2. Firma simple NO acreditada, para firmantes registrados por el
-   administrador (variable FIRMANTES). Cada firmante tiene su propia clave,
-   y su nombre queda fijo: nadie puede firmar a nombre de otra persona.
+2. Firma simple NO acreditada, para personas con cuenta verificada (Auth0 y
+   verificación de identidad). Su nombre sale de su documento y queda fijo:
+   nadie puede firmar a nombre de otra persona.
    El QR indica el tipo de firma: "FIRMA ELECTRONICA SIMPLE".
 
 Reglas de seguridad que cumple este archivo:
@@ -15,12 +15,12 @@ Reglas de seguridad que cumple este archivo:
   Nunca se escriben en disco, en base de datos ni en logs.
 - No se crean archivos temporales: todo se procesa en memoria (BytesIO).
 - Se limita el tamaño de los archivos y se valida que el PDF sea un PDF.
-- Todas las rutas (salvo /salud) piden una clave de acceso.
+- Las rutas de firma piden iniciar sesión; solo /salud y la verificación
+  pública (/registro, /verificar-pdf) no la piden.
 """
 
 import hashlib
 import io
-import json
 import os
 import re
 import secrets
@@ -80,38 +80,6 @@ def _cargar_env(ruta: Path) -> None:
 
 _cargar_env(Path(__file__).with_name(".env"))
 
-# Clave general (administrador): solo permite firmar subiendo un certificado.
-CLAVE_ACCESO = os.environ.get("CLAVE_ACCESO", "")
-if len(CLAVE_ACCESO) < 8:
-    raise RuntimeError(
-        "Falta la variable CLAVE_ACCESO (mínimo 8 caracteres). "
-        "Defínela en backend/.env o en el panel de Render."
-    )
-
-
-def _cargar_firmantes() -> list[dict]:
-    """FIRMANTES es una lista JSON: [{"nombre", "identificacion", "clave_sha256", "lugar"}].
-    Se guarda solo el hash (huella) de cada clave, nunca la clave."""
-    crudo = os.environ.get("FIRMANTES", "").strip()
-    if not crudo:
-        return []
-    try:
-        lista = json.loads(crudo)
-        return [
-            {
-                "nombre": str(f["nombre"]).strip().upper(),
-                "identificacion": str(f["identificacion"]).strip(),
-                "clave_sha256": str(f["clave_sha256"]).strip().lower(),
-                "lugar": str(f.get("lugar", "")).strip(),
-            }
-            for f in lista
-        ]
-    except (ValueError, KeyError, TypeError):
-        raise RuntimeError("La variable FIRMANTES no tiene un formato JSON válido.")
-
-
-FIRMANTES = _cargar_firmantes()
-
 ORIGENES_PERMITIDOS = [
     o.strip()
     for o in os.environ.get("ORIGENES_PERMITIDOS", "http://localhost:3000").split(",")
@@ -129,9 +97,8 @@ ZONA_HORARIA = ZoneInfo("America/Guayaquil")
 # Marca que llevan los certificados de firma simple creados por esta app
 MARCA_FIRMA_SIMPLE = "Firma App - firma simple NO acreditada"
 
-# Límite de intentos fallidos de clave por IP (protección contra adivinar)
-MAX_FALLOS = 5
-VENTANA_FALLOS_SEG = 10 * 60
+# Ventana de tiempo para limitar las consultas públicas por IP
+VENTANA_CONSULTAS_SEG = 10 * 60
 
 
 # ---------------------------------------------------------------------------
@@ -150,7 +117,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ORIGENES_PERMITIDOS,
     allow_methods=["GET", "POST"],
-    allow_headers=["X-Clave-Acceso", "Authorization", "X-Enlace"],
+    allow_headers=["Authorization", "X-Enlace"],
     expose_headers=["Content-Disposition", "X-Firmante", "X-Tipo-Firma", "X-Codigo-Verificacion"],
 )
 
@@ -172,9 +139,6 @@ app.include_router(cuentas.rutas)
 # Control de acceso
 # ---------------------------------------------------------------------------
 
-_fallos_por_ip: dict[str, deque] = defaultdict(deque)
-
-
 def _ip_cliente(request: Request) -> str:
     # Render pone la IP real del cliente en X-Forwarded-For
     reenviada = request.headers.get("x-forwarded-for", "")
@@ -183,37 +147,10 @@ def _ip_cliente(request: Request) -> str:
     return request.client.host if request.client else "desconocida"
 
 
-def verificar_acceso(request: Request, clave: str | None) -> dict | None:
-    """Devuelve el firmante registrado dueño de la clave, o None si es la clave
-    general del administrador. Si la clave es incorrecta, lanza un error 401."""
-    if cuentas.activas():
-        raise HTTPException(401, "Inicia sesión con tu cuenta.")
-    ip = _ip_cliente(request)
-    ahora = time.monotonic()
-    fallos = _fallos_por_ip[ip]
-    while fallos and ahora - fallos[0] > VENTANA_FALLOS_SEG:
-        fallos.popleft()
-    if len(fallos) >= MAX_FALLOS:
-        raise HTTPException(429, "Demasiados intentos. Espera 10 minutos.")
-
-    if clave:
-        if secrets.compare_digest(clave.encode("utf-8"), CLAVE_ACCESO.encode("utf-8")):
-            fallos.clear()
-            return None
-        huella = hashlib.sha256(clave.encode("utf-8")).hexdigest()
-        for firmante in FIRMANTES:
-            if secrets.compare_digest(huella, firmante["clave_sha256"]):
-                fallos.clear()
-                return firmante
-
-    fallos.append(ahora)
-    raise HTTPException(401, "Clave de acceso incorrecta.")
-
-
-def identificar(request: Request, clave: str | None, autorizacion: str | None) -> dict | None:
-    """Como verificar_acceso, pero también acepta una sesión de Auth0."""
+def identificar(autorizacion: str | None) -> dict:
+    """Exige una sesión de Auth0 con la identidad verificada y devuelve el firmante."""
     if not autorizacion:
-        return verificar_acceso(request, clave)
+        raise HTTPException(401, "Inicia sesión con tu cuenta.")
     cuenta = cuentas.cuenta_actual(autorizacion)
     if not cuenta["dni"]:
         raise HTTPException(403, "Primero registra tu nombre y DNI.")
@@ -221,7 +158,7 @@ def identificar(request: Request, clave: str | None, autorizacion: str | None) -
     return {"nombre": cuenta["nombre"], "identificacion": cuenta["dni"], "correo": cuenta["correo"]}
 
 
-# Las rutas públicas de verificación no piden clave, pero tienen un límite
+# Las rutas públicas de verificación no piden sesión, pero tienen un límite
 # de consultas por IP para que nadie sature el servidor.
 MAX_CONSULTAS = 40
 _consultas_por_ip: dict[str, deque] = defaultdict(deque)
@@ -231,7 +168,7 @@ def limitar_consultas(request: Request) -> None:
     ip = _ip_cliente(request)
     ahora = time.monotonic()
     consultas = _consultas_por_ip[ip]
-    while consultas and ahora - consultas[0] > VENTANA_FALLOS_SEG:
+    while consultas and ahora - consultas[0] > VENTANA_CONSULTAS_SEG:
         consultas.popleft()
     if len(consultas) >= MAX_CONSULTAS:
         raise HTTPException(429, "Demasiadas consultas. Espera unos minutos.")
@@ -738,30 +675,16 @@ def salud():
     return {"estado": "ok"}
 
 
-@app.post("/verificar-acceso")
-def verificar(request: Request, x_clave_acceso: str | None = Header(default=None)):
-    firmante = verificar_acceso(request, x_clave_acceso)
-    datos = None
-    if firmante:
-        datos = {
-            "nombre": firmante["nombre"],
-            "identificacion": firmante["identificacion"],
-            "lugar": firmante["lugar"],
-        }
-    return {"acceso": True, "firmante": datos}
-
-
 @app.post("/vista-sello")
 def vista_sello(
     request: Request,
     lugar: str = Form(""),
     con_certificado: bool = Form(False),
-    x_clave_acceso: str | None = Header(default=None),
     authorization: str | None = Header(default=None),
 ):
     """Imagen PNG del sello tal como saldrá (con un QR de muestra), para la
     vista previa donde se arrastra la firma."""
-    firmante = identificar(request, x_clave_acceso, authorization)
+    firmante = identificar(authorization)
     lugar = _texto_seguro(lugar, 60)
     fecha = datetime.now(ZONA_HORARIA).strftime("%Y-%m-%d %H:%M")
     if firmante and not con_certificado:
@@ -782,12 +705,11 @@ def vista_sello(
 async def vista_firma(
     request: Request,
     firma_imagen: UploadFile = File(...),
-    x_clave_acceso: str | None = Header(default=None),
     authorization: str | None = Header(default=None),
 ):
     """La firma a mano ya recortada y sin fondo, tal como saldrá en el PDF.
     Solo se procesa en memoria: no se guarda."""
-    identificar(request, x_clave_acceso, authorization)
+    identificar(authorization)
     datos = await _leer_limitado(firma_imagen, MAX_FIRMA_BYTES, "archivo de la firma")
     try:
         imagen = await run_in_threadpool(firma_manuscrita.preparar, datos)
@@ -814,10 +736,9 @@ async def firmar(
     y: float | None = Form(None),
     firma_imagen: UploadFile | None = File(None),
     con_sello: bool = Form(True),
-    x_clave_acceso: str | None = Header(default=None),
     authorization: str | None = Header(default=None),
 ):
-    firmante_registrado = identificar(request, x_clave_acceso, authorization)
+    firmante_registrado = identificar(authorization)
     lugar = _texto_seguro(lugar, 60)
     razon = _texto_seguro(razon, 80)
 
