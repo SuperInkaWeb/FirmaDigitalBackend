@@ -129,6 +129,19 @@ CONSULTA = "consulta"
 PROPIA = "propia"
 
 
+def _con_pais(pais: str, numero: str) -> str:
+    """Cómo se guarda el documento. Los de Colombia y Argentina llevan el país
+    delante, porque su número puede ser igual al de otra persona de otro país."""
+    return numero if pais in ("EC", "PE") else f"{pais}-{numero}"
+
+
+def _separar_pais(dni: str) -> tuple[str, str]:
+    if "-" in dni:
+        pais, numero = dni.split("-", 1)
+        return pais, numero
+    return ("PE" if len(dni) == 8 else "EC"), dni
+
+
 def _cifrador() -> Fernet:
     clave = hashlib.sha256(os.environ["CLAVE_FOTOS"].strip().encode()).digest()
     return Fernet(base64.urlsafe_b64encode(clave))
@@ -226,6 +239,7 @@ def verificar_identidad(
     reverso: UploadFile = File(...),
     numero: str = Form(""),
     nombre: str = Form(""),
+    pais: str = Form(""),
     authorization: str | None = Header(default=None),
     x_enlace: str | None = Header(default=None),
 ):
@@ -235,12 +249,16 @@ def verificar_identidad(
         raise HTTPException(404, "La verificación con fotos no está activada.")
     if _estado(cuenta)["estado"] == "verificado":
         return {"estado": "verificado"}
+    numero = numero.strip()
+    if cuenta["dni"]:
+        pais, numero = _separar_pais(cuenta["dni"])
+    if pais not in identidad.PAISES:
+        raise HTTPException(400, "Elige el país de tu documento. Si no te aparece, recarga la página.")
     _limitar_intentos(cuenta["sub"])
 
     # El número y el nombre salen del documento; solo si no se leen, se escriben
-    dni = cuenta["dni"] or numero.strip()
-    if not cuenta["dni"] and dni and not re.fullmatch(r"[0-9]{8}|[0-9]{10}", dni):
-        raise HTTPException(400, "Escribe tu DNI de Perú (8 números) o tu cédula de Ecuador (10 números).")
+    if not cuenta["dni"] and numero and not re.fullmatch(identidad.PAISES[pais][1], numero):
+        raise HTTPException(400, "Ese número no corresponde a un documento del país elegido.")
     escrito = "" if cuenta["nombre"] else " ".join(nombre.split()).upper()
     if escrito and not (5 <= len(escrito) <= 80 and re.fullmatch(r"[^\W\d_]+(?:[ '\-][^\W\d_]+)+", escrito)):
         raise HTTPException(400, "Escribe tus nombres y apellidos, solo con letras.")
@@ -252,7 +270,7 @@ def verificar_identidad(
             raise HTTPException(413, "Cada foto debe pesar menos de 8 MB.")
         fotos.append(datos)
     try:
-        estado, leido = identidad.revisar(fotos[0], fotos[1], dni, escrito, fotos[2])
+        estado, leido = identidad.revisar(fotos[0], fotos[1], numero, escrito, fotos[2], pais)
     except ValueError as e:
         raise HTTPException(400, str(e))
     except Exception:
@@ -260,7 +278,7 @@ def verificar_identidad(
     if estado != "verificado":
         return {"estado": estado}
 
-    dni = leido["numero"]
+    dni = cuenta["dni"] or _con_pais(pais, leido["numero"])
     if not cuenta["dni"] and registro.dni_en_uso(dni):
         raise HTTPException(409, "Ese documento ya está registrado en otra cuenta.")
     nombre_oficial = cuenta["nombre"]
@@ -273,7 +291,7 @@ def verificar_identidad(
             return {"estado": "no_encontrado"}
     nombre_oficial = nombre_oficial or escrito or leido["nombre"]
     if not nombre_oficial:
-        return {"estado": "nombre_no_leido", "numero": dni}
+        return {"estado": "nombre_no_leido", "numero": leido["numero"]}
 
     ahora = datetime.now(timezone.utc).isoformat(timespec="seconds")
     cifrador = _cifrador()

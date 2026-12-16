@@ -119,13 +119,39 @@ def _puntaje_real(imagen: np.ndarray, cara: np.ndarray) -> float:
     return float(real - falso)
 
 
-def contiene_numero(textos, numero: str) -> bool:
+# País -> (texto del encabezado del documento, formato del número)
+PAISES = {
+    "EC": ("REPUBLICADELECUADOR", r"[0-9]{10}"),
+    "PE": ("REPUBLICADELPERU", r"[0-9]{8}"),
+    "CO": ("REPUBLICADECOLOMBIA", r"[0-9]{6,10}"),
+    "AR": ("REPUBLICAARGENTINA", r"[0-9]{7,8}"),
+}
+_CODIGOS_MRZ = {"ECU": "EC", "PER": "PE", "COL": "CO", "ARG": "AR"}
+
+
+def pais_del_documento(frente, atras=()) -> str:
+    """El país que emitió el documento, según su encabezado o, si no se lee, según
+    las líneas de lectura mecánica ('' si no está claro). No se usa la
+    nacionalidad ni el lugar de nacimiento: pueden ser de otro país."""
+    todo = _solo_letras(" ".join(frente))
+    hallados = {p for p, (titulo, _) in PAISES.items() if titulo in todo}
+    if not hallados:
+        for texto in [*frente, *atras]:
+            mrz = re.match(r"[I1][A-Z<](ECU|PER|COL|ARG)(?=[A-Z0-9<]*\d)", texto.replace(" ", "").upper())
+            if mrz:
+                hallados.add(_CODIGOS_MRZ[mrz.group(1)])
+    return hallados.pop() if len(hallados) == 1 else ""
+
+
+def contiene_numero(textos, numero: str, pais: str) -> bool:
     """True si el número aparece completo en alguna línea (se admiten guiones,
     puntos o espacios en medio, y el dígito verificador del DNI de Perú)."""
     for texto in textos:
-        for grupo in re.findall(r"\d(?:[\d .\-]*\d)?", texto):
+        for grupo in re.findall(r"\d(?:[\d .,\-]*\d)?", texto):
+            if re.fullmatch(r"\d{1,2}[ .\-]+\d{1,2}[ .\-]+\d{4}", grupo):
+                continue  # es una fecha
             digitos = re.sub(r"\D", "", grupo)
-            if digitos == numero or (len(numero) == 8 and len(digitos) == 9 and digitos[:8] == numero):
+            if digitos == numero or (pais == "PE" and len(digitos) == 9 and digitos[:8] == numero):
                 return True
     return False
 
@@ -142,15 +168,18 @@ def contiene_nombre(textos, nombre: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Lectura del número y el nombre del documento (cédula de Ecuador o DNI de Perú)
+# Lectura del número y el nombre del documento (Ecuador, Perú, Colombia y Argentina)
 # ---------------------------------------------------------------------------
 
 APELLIDOS = ("PRIMERAPELLIDO", "SEGUNDOAPELLIDO", "APELLIDOPATERNO", "APELLIDOMATERNO", "APELLIDOS")
 NOMBRES = ("PRENOMBRES", "NOMBRES")
+# El DNI de Argentina los rotula en singular: "Apellido / Surname", "Nombre / Name"
+APELLIDOS_AR, NOMBRES_AR = ("APELLIDO",), ("NOMBRE",)
 # Otras palabras impresas que nunca son parte de un nombre
 ROTULOS = ("APELLIDO", "NOMBRE", "NACIONALIDAD", "FECHA", "SEXO", "LUGAR", "FIRMA", "REPUBLICA",
            "CEDULA", "IDENTIDAD", "DOCUMENTO", "REGISTRO", "CONDICION", "CIUDADANIA", "ESTADO",
-           "CIVIL", "UBIGEO", "NACIONAL", "DIRECCION", "VENCIMIENTO", "EMISION")
+           "CIVIL", "UBIGEO", "NACIONAL", "DIRECCION", "VENCIMIENTO", "EMISION", "SURNAME", "NUIP", "NUMERO",
+           "EJEMPLAR", "TRAMITE", "PERSONAL", "ESTATURA", "EXPEDICION", "EXPIRACION")
 
 
 def _cedula_valida(n: str) -> bool:
@@ -161,16 +190,29 @@ def _cedula_valida(n: str) -> bool:
     return (10 - suma % 10) % 10 == int(n[9])
 
 
-def leer_numero(textos) -> str:
+def leer_numero(textos, pais: str) -> str:
     """El número de cédula o DNI que aparece en el documento ('' si no está claro)."""
-    peru = "PERU" in _solo_letras(" ".join(textos))
+    if pais in ("CO", "AR"):
+        # Van con puntos de miles: 1.023.456.789 o 12.345.678
+        hallados = set()
+        for texto in textos:
+            for grupo in re.findall(r"(?<![\d.,])\d{1,3}(?:[., ]{1,2}\d{3}){1,3}(?![.,]?\d)", texto):
+                numero = re.sub(r"\D", "", grupo)
+                if re.fullmatch(PAISES[pais][1], numero):
+                    hallados.add(numero)
+        if not hallados:  # sin puntos: solo si va junto a su rótulo o solo en la línea
+            for texto in textos:
+                solo = re.fullmatch(r"(?:N[UÚ]MERO|NUIP|DOCUMENTO|DNI)?[ .:]*(\d{7,10})", texto.strip().upper())
+                if solo and re.fullmatch(PAISES[pais][1], solo.group(1)):
+                    hallados.add(solo.group(1))
+        return hallados.pop() if len(hallados) == 1 else ""
     for texto in textos:
-        if not peru:
+        if pais == "EC":
             for grupo in re.findall(r"(?<!\d)\d{9}[ \-]?\d(?!\d)", texto):
                 numero = re.sub(r"\D", "", grupo)
                 if _cedula_valida(numero):
                     return numero
-    if peru:
+    if pais == "PE":
         # Con dígito verificador (12345678-9) o los 8 seguidos; las fechas llevan espacios
         for patron in (r"(?<!\d)(\d{8}) ?- ?\d(?!\d)", r"(?<!\d)(\d{8})(?!\d)"):
             for texto in textos:
@@ -180,9 +222,11 @@ def leer_numero(textos) -> str:
     return ""
 
 
-def leer_nombre(textos, cajas) -> str:
+def leer_nombre(textos, cajas, pais: str) -> str:
     """Nombres y apellidos según los rótulos impresos: el valor está al lado o
     justo debajo de cada rótulo. '' si no se encuentran ambos."""
+    rotulos_apellido = APELLIDOS_AR if pais == "AR" else APELLIDOS
+    rotulos_nombre = NOMBRES_AR if pais == "AR" else NOMBRES
     lineas = []
     for texto, caja in zip(textos, cajas):
         xs, ys = [float(p[0]) for p in caja], [float(p[1]) for p in caja]
@@ -212,7 +256,7 @@ def leer_nombre(textos, cajas) -> str:
             limpio = _solo_letras(texto)
             rotulo = next((r for r in rotulos if r in limpio), None)
             # PRENOMBRES contiene NOMBRE; un rótulo de apellido no vale como nombre
-            if not rotulo or (rotulos is NOMBRES and "APELLIDO" in limpio):
+            if not rotulo or (rotulos is rotulos_nombre and "APELLIDO" in limpio):
                 continue
             despues = texto.split(":", 1)[1].strip() if ":" in texto else ""
             if despues and not es_rotulo(despues):
@@ -221,7 +265,23 @@ def leer_nombre(textos, cajas) -> str:
             partes.extend(debajo(y, x, alto))
         return " ".join(partes)
 
-    nombres, apellidos = valor(NOMBRES), valor(APELLIDOS)
+    def encima_de(rotulo) -> str:
+        """La línea de solo letras justo encima de un rótulo."""
+        for y, x, alto, texto in lineas:
+            if _solo_letras(texto) != rotulo:
+                continue
+            previas = [(y2, t2) for y2, x2, alto2, t2 in lineas
+                       if y - alto2 * 2.2 < y2 < y - alto2 * 0.4 and abs(x2 - x) < alto2 * 8
+                       and not es_rotulo(t2) and re.fullmatch(r"[^\W\d_]+(?:[ '\-][^\W\d_]+)*", t2)]
+            return max(previas)[1] if previas else ""
+        return ""
+
+    todo = _solo_letras(" ".join(textos))
+    if pais == "CO" and ("IDENTIFICACIONPERSONAL" in todo or "NUIP" not in todo):
+        # Cédula amarilla de Colombia: cada rótulo va debajo de su valor
+        nombres, apellidos = encima_de("NOMBRES"), encima_de("APELLIDOS")
+    else:
+        nombres, apellidos = valor(rotulos_nombre), valor(rotulos_apellido)
     # Cédula de Ecuador anterior: un solo rótulo, apellidos arriba y nombres abajo
     for y, x, alto, texto in lineas:
         limpio = _solo_letras(texto)
@@ -254,11 +314,13 @@ def preparar() -> None:
 
 
 def revisar(documento: bytes, selfie: bytes, numero: str = "",
-            nombre_escrito: str = "", reverso: bytes | None = None) -> tuple[str, dict]:
+            nombre_escrito: str = "", reverso: bytes | None = None,
+            pais: str = "EC") -> tuple[str, dict]:
     """Devuelve (estado, datos). Si no llega el número, se lee del documento;
     datos trae "numero" y "nombre" leídos. Estados: verificado, sin_cara_documento,
     sin_cara_selfie, selfie_falsa, rostro_distinto, numero_no_visible,
-    reverso_es_frente, reverso_ilegible,
+    reverso_es_frente, reverso_ilegible, pais_distinto (el documento no es del país
+    elegido o no se lee de cuál es),
     numero_no_leido y nombre_no_visible (solo si lo escribió la persona)."""
     with _turno:
         m = _cargar()
@@ -278,25 +340,31 @@ def revisar(documento: bytes, selfie: bytes, numero: str = "",
             m["cv2"].FaceRecognizerSF_FR_COSINE)), 3)
         if datos["parecido"] < PARECIDO_MINIMO:
             return "rostro_distinto", datos
+        textos_atras: list[str] = []
         if reverso is not None:
             # La parte de atrás: sin una cara grande y con texto que se pueda leer
             atras, cara_atras = _enderezar(_leer(reverso))
             if cara_atras is not None and cara_atras[2] > cara_doc[2] * 0.6:
                 return "reverso_es_frente", datos
             def lineas(img):
-                return len(m["lector"](img, use_det=True, use_cls=False, use_rec=True).txts or [])
+                return list(m["lector"](img, use_det=True, use_cls=False, use_rec=True).txts or [])
 
             # Si salió de lado, sin cara que sirva de guía, se prueba girada
-            if lineas(atras) < 3 and lineas(np.ascontiguousarray(np.rot90(atras))) < 3:
+            textos_atras = lineas(atras)
+            if len(textos_atras) < 3:
+                textos_atras = lineas(np.ascontiguousarray(np.rot90(atras)))
+            if len(textos_atras) < 3:
                 return "reverso_ilegible", datos
         # La biblioteca recuerda las opciones de la llamada anterior: se piden siempre
         leido = m["lector"](foto_doc, use_det=True, use_cls=False, use_rec=True)
         textos = list(leido.txts or [])
-        datos["numero"] = numero or leer_numero(textos)
-        datos["nombre"] = leer_nombre(textos, leido.boxes if textos else [])
+        if pais_del_documento(textos, textos_atras) != pais:
+            return "pais_distinto", datos
+        datos["numero"] = numero or leer_numero(textos, pais)
+        datos["nombre"] = leer_nombre(textos, leido.boxes if textos else [], pais)
         if not datos["numero"]:
             return "numero_no_leido", datos
-        if not contiene_numero(textos, datos["numero"]):
+        if not contiene_numero(textos, datos["numero"], pais):
             return "numero_no_visible", datos
         if nombre_escrito and not contiene_nombre(textos, nombre_escrito):
             return "nombre_no_visible", datos

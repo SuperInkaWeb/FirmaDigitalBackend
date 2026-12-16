@@ -21,7 +21,8 @@ SERVICIOS = {
 
 
 def disponible(documento: str) -> bool:
-    servicio = SERVICIOS.get(len(documento))
+    # Solo Ecuador y Perú; los de otros países llevan prefijo (CO-..., AR-...)
+    servicio = SERVICIOS.get(len(documento)) if documento.isdigit() else None
     return bool(servicio and os.environ.get(servicio[1], "").strip())
 
 
