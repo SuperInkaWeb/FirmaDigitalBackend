@@ -315,12 +315,12 @@ def preparar() -> None:
 
 def revisar(documento: bytes, selfie: bytes, numero: str = "",
             nombre_escrito: str = "", reverso: bytes | None = None,
-            pais: str = "EC") -> tuple[str, dict]:
+            pais: str = "") -> tuple[str, dict]:
     """Devuelve (estado, datos). Si no llega el número, se lee del documento;
-    datos trae "numero" y "nombre" leídos. Estados: verificado, sin_cara_documento,
+    datos trae "pais", "numero" y "nombre" leídos. Estados: verificado, sin_cara_documento,
     sin_cara_selfie, selfie_falsa, rostro_distinto, numero_no_visible,
-    reverso_es_frente, reverso_ilegible, pais_distinto (el documento no es del país
-    elegido o no se lee de cuál es),
+    reverso_es_frente, reverso_ilegible, pais_no_leido (no se lee de qué país es, o
+    no es uno de los admitidos), pais_distinto (no es del país ya registrado, si se indica),
     numero_no_leido y nombre_no_visible (solo si lo escribió la persona)."""
     with _turno:
         m = _cargar()
@@ -358,8 +358,14 @@ def revisar(documento: bytes, selfie: bytes, numero: str = "",
         # La biblioteca recuerda las opciones de la llamada anterior: se piden siempre
         leido = m["lector"](foto_doc, use_det=True, use_cls=False, use_rec=True)
         textos = list(leido.txts or [])
-        if pais_del_documento(textos, textos_atras) != pais:
+        hallado = pais_del_documento(textos, textos_atras)
+        if not hallado:
+            return "pais_no_leido", datos
+        if pais and hallado != pais:
             return "pais_distinto", datos
+        datos["pais"] = pais = hallado
+        if numero and not re.fullmatch(PAISES[pais][1], numero):
+            return "numero_no_visible", datos
         datos["numero"] = numero or leer_numero(textos, pais)
         datos["nombre"] = leer_nombre(textos, leido.boxes if textos else [], pais)
         if not datos["numero"]:

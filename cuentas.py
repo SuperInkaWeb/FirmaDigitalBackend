@@ -239,7 +239,6 @@ def verificar_identidad(
     reverso: UploadFile = File(...),
     numero: str = Form(""),
     nombre: str = Form(""),
-    pais: str = Form(""),
     authorization: str | None = Header(default=None),
     x_enlace: str | None = Header(default=None),
 ):
@@ -249,16 +248,13 @@ def verificar_identidad(
         raise HTTPException(404, "La verificación con fotos no está activada.")
     if _estado(cuenta)["estado"] == "verificado":
         return {"estado": "verificado"}
-    numero = numero.strip()
-    if cuenta["dni"]:
-        pais, numero = _separar_pais(cuenta["dni"])
-    if pais not in identidad.PAISES:
-        raise HTTPException(400, "Elige el país de tu documento. Si no te aparece, recarga la página.")
+    # El país se lee del documento; solo se exige uno si la cuenta ya tiene número
+    pais, numero = _separar_pais(cuenta["dni"]) if cuenta["dni"] else ("", numero.strip())
     _limitar_intentos(cuenta["sub"])
 
     # El número y el nombre salen del documento; solo si no se leen, se escriben
-    if not cuenta["dni"] and numero and not re.fullmatch(identidad.PAISES[pais][1], numero):
-        raise HTTPException(400, "Ese número no corresponde a un documento del país elegido.")
+    if not cuenta["dni"] and numero and not re.fullmatch(r"[0-9]{6,10}", numero):
+        raise HTTPException(400, "Escribe el número de tu documento, solo con números.")
     escrito = "" if cuenta["nombre"] else " ".join(nombre.split()).upper()
     if escrito and not (5 <= len(escrito) <= 80 and re.fullmatch(r"[^\W\d_]+(?:[ '\-][^\W\d_]+)+", escrito)):
         raise HTTPException(400, "Escribe tus nombres y apellidos, solo con letras.")
@@ -278,7 +274,7 @@ def verificar_identidad(
     if estado != "verificado":
         return {"estado": estado}
 
-    dni = cuenta["dni"] or _con_pais(pais, leido["numero"])
+    dni = cuenta["dni"] or _con_pais(leido["pais"], leido["numero"])
     if not cuenta["dni"] and registro.dni_en_uso(dni):
         raise HTTPException(409, "Ese documento ya está registrado en otra cuenta.")
     nombre_oficial = cuenta["nombre"]
