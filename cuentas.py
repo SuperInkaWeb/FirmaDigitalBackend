@@ -130,7 +130,7 @@ PROPIA = "propia"
 
 
 def _con_pais(pais: str, numero: str) -> str:
-    """Cómo se guarda el documento. Los de Colombia y Argentina llevan el país
+    """Cómo se guarda el documento. Los que no son de Ecuador ni Perú llevan el país
     delante, porque su número puede ser igual al de otra persona de otro país."""
     return numero if pais in ("EC", "PE") else f"{pais}-{numero}"
 
@@ -239,6 +239,7 @@ def verificar_identidad(
     reverso: UploadFile = File(...),
     numero: str = Form(""),
     nombre: str = Form(""),
+    pais: str = Form(""),
     authorization: str | None = Header(default=None),
     x_enlace: str | None = Header(default=None),
 ):
@@ -248,16 +249,26 @@ def verificar_identidad(
         raise HTTPException(404, "La verificación con fotos no está activada.")
     if _estado(cuenta)["estado"] == "verificado":
         return {"estado": "verificado"}
-    # El país se lee del documento; solo se exige uno si la cuenta ya tiene número
-    pais, numero = _separar_pais(cuenta["dni"]) if cuenta["dni"] else ("", numero.strip())
+    # El país se lee del documento. Solo se usa el que se escribe si es otro de los
+    # admitidos, o el de la cuenta si ya tiene número
+    if pais in identidad.PAISES:
+        pais = ""
+    if cuenta["dni"]:
+        pais, numero = _separar_pais(cuenta["dni"])
+    otro = bool(pais) and pais not in identidad.PAISES
+    numero = re.sub(r"[\s.\-/]", "", numero).upper()
+    if otro and not (re.fullmatch(r"[A-Z]{2}", pais) and re.fullmatch(r"(?=(?:[A-Z]*[0-9]){4})[A-Z0-9]{5,20}", numero)):
+        raise HTTPException(400, "Revisa el país y el número de tu documento.")
     _limitar_intentos(cuenta["sub"])
 
     # El número y el nombre salen del documento; solo si no se leen, se escriben
-    if not cuenta["dni"] and numero and not re.fullmatch(r"[0-9]{6,10}", numero):
+    if not cuenta["dni"] and not otro and numero and not re.fullmatch(r"[0-9]{6,10}", numero):
         raise HTTPException(400, "Escribe el número de tu documento, solo con números.")
     escrito = "" if cuenta["nombre"] else " ".join(nombre.split()).upper()
     if escrito and not (5 <= len(escrito) <= 80 and re.fullmatch(r"[^\W\d_]+(?:[ '\-][^\W\d_]+)+", escrito)):
         raise HTTPException(400, "Escribe tus nombres y apellidos, solo con letras.")
+    if otro and not (escrito or cuenta["nombre"]):
+        raise HTTPException(400, "Escribe tus nombres y apellidos.")
 
     fotos = []
     for archivo in (documento, selfie, reverso):
@@ -266,7 +277,8 @@ def verificar_identidad(
             raise HTTPException(413, "Cada foto debe pesar menos de 8 MB.")
         fotos.append(datos)
     try:
-        estado, leido = identidad.revisar(fotos[0], fotos[1], numero, escrito, fotos[2], pais)
+        estado, leido = identidad.revisar(fotos[0], fotos[1], numero,
+                                          cuenta["nombre"] if otro and cuenta["nombre"] else escrito, fotos[2], pais)
     except ValueError as e:
         raise HTTPException(400, str(e))
     except Exception:

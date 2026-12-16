@@ -156,15 +156,35 @@ def contiene_numero(textos, numero: str, pais: str) -> bool:
     return False
 
 
+def contiene_numero_otro(textos, numero: str) -> bool:
+    """Como contiene_numero, para documentos de otros países: el número puede llevar
+    letras. Tiene que estar completo: no vale un pedazo, ni una fecha."""
+    separador = r"[ .\-/]?"
+    patron = re.compile(r"(?<![A-Z0-9])(?<!\d[ .\-/])" + separador.join(map(re.escape, numero))
+                        + r"(?![A-Z0-9])(?![ .]\d)")
+    for texto in textos:
+        texto = re.sub(r"(?<!\d)(?:\d{1,2}[ ./\-]\d{1,2}[ ./\-]\d{4}|\d{4}[ ./\-]\d{1,2}[ ./\-]\d{1,2})(?!\d)",
+                       "|", texto.upper())
+        if patron.search(texto):
+            return True
+    return False
+
+
 def _solo_letras(texto: str) -> str:
     plano = unicodedata.normalize("NFD", texto.upper())
     return re.sub(r"[^A-Z]", "", plano)
 
 
+_PARTICULAS = {"DE", "DEL", "LA", "LAS", "LOS", "DA", "DO", "DOS", "VAN", "VON", "Y", "E"}
+
+
 def contiene_nombre(textos, nombre: str) -> bool:
-    """True si cada nombre y apellido escrito aparece en el documento."""
+    """True si cada nombre y apellido escrito aparece en el documento. Los de una o
+    dos letras tienen que ser una palabra completa; "de", "la"... no cuentan."""
     todo = _solo_letras(" ".join(textos))
-    return all(_solo_letras(p) in todo for p in nombre.split() if len(p) > 2)
+    sueltas = {_solo_letras(p) for t in textos for p in re.split(r"[^\w]+|_", t)}
+    partes = [p for p in map(_solo_letras, nombre.split()) if p not in _PARTICULAS]
+    return len(partes) >= 2 and all(p and (p in sueltas or len(p) > 2 and p in todo) for p in partes)
 
 
 # ---------------------------------------------------------------------------
@@ -321,7 +341,9 @@ def revisar(documento: bytes, selfie: bytes, numero: str = "",
     sin_cara_selfie, selfie_falsa, rostro_distinto, numero_no_visible,
     reverso_es_frente, reverso_ilegible, pais_no_leido (no se lee de qué país es, o
     no es uno de los admitidos), pais_distinto (no es del país ya registrado, si se indica),
-    numero_no_leido y nombre_no_visible (solo si lo escribió la persona)."""
+    numero_no_leido y nombre_no_visible (solo si lo escribió la persona).
+    Si pais no es uno de PAISES, es un documento de otro país: se comprueba que el
+    número y el nombre escritos estén en la parte de adelante."""
     with _turno:
         m = _cargar()
         foto_doc, foto_yo = _leer(documento), _leer(selfie)
@@ -353,16 +375,23 @@ def revisar(documento: bytes, selfie: bytes, numero: str = "",
             textos_atras = lineas(atras)
             if len(textos_atras) < 3:
                 textos_atras = lineas(np.ascontiguousarray(np.rot90(atras)))
-            if len(textos_atras) < 3:
-                return "reverso_ilegible", datos
         # La biblioteca recuerda las opciones de la llamada anterior: se piden siempre
         leido = m["lector"](foto_doc, use_det=True, use_cls=False, use_rec=True)
         textos = list(leido.txts or [])
         hallado = pais_del_documento(textos, textos_atras)
-        if not hallado:
+        if not hallado and not pais:
             return "pais_no_leido", datos
-        if pais and hallado != pais:
-            return "pais_distinto", datos
+        if pais and hallado != pais and (hallado or pais in PAISES):
+            return "pais_distinto" if hallado else "pais_no_leido", datos
+        if not hallado:
+            datos.update(pais=pais, numero=numero, nombre=nombre_escrito)
+            if not contiene_numero_otro(textos, numero):
+                return "numero_no_visible", datos
+            if not contiene_nombre(textos, nombre_escrito):
+                return "nombre_no_visible", datos
+            return "verificado", datos
+        if reverso is not None and len(textos_atras) < 3:
+            return "reverso_ilegible", datos
         datos["pais"] = pais = hallado
         if numero and not re.fullmatch(PAISES[pais][1], numero):
             return "numero_no_visible", datos
