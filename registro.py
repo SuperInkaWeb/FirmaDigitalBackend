@@ -73,6 +73,16 @@ CREATE TABLE IF NOT EXISTS fotos_reverso (
 _preparado = False
 
 
+def _agregar_correo(cursor) -> None:
+    """Las tablas creadas antes no tienen la columna del correo: se agrega una vez."""
+    if _url():
+        cursor.execute("ALTER TABLE firmas ADD COLUMN IF NOT EXISTS correo TEXT NOT NULL DEFAULT ''")
+        return
+    cursor.execute("PRAGMA table_info(firmas)")
+    if "correo" not in [c[1] for c in cursor.fetchall()]:
+        cursor.execute("ALTER TABLE firmas ADD COLUMN correo TEXT NOT NULL DEFAULT ''")
+
+
 def _url() -> str:
     return os.environ.get("DATABASE_URL", "").strip()
 
@@ -102,6 +112,7 @@ def _ejecutar(consulta: str, valores: tuple = (), una: bool = False, todas: bool
         if not _preparado:
             cursor.execute(_CREAR_TABLA)
             cursor.execute(_CREAR_INDICE)
+            _agregar_correo(cursor)
             cursor.execute(_CREAR_USUARIOS)
             cursor.execute(_CREAR_VERIFICACIONES)
             cursor.execute(_CREAR_FOTOS)
@@ -115,10 +126,13 @@ def _ejecutar(consulta: str, valores: tuple = (), una: bool = False, todas: bool
         conexion.close()
 
 
-def guardar(registro: dict) -> None:
+def guardar(registro: dict, correo: str = "") -> None:
+    """El correo dice qué cuenta firmó. No sale en la verificación pública:
+    sirve para encontrar y borrar las firmas de una cuenta."""
     _ejecutar(
-        f"INSERT INTO firmas ({', '.join(_CAMPOS)}) VALUES ({', '.join(['%s'] * len(_CAMPOS))})",
-        tuple(registro[c] for c in _CAMPOS),
+        f"INSERT INTO firmas ({', '.join(_CAMPOS)}, correo) "
+        f"VALUES ({', '.join(['%s'] * (len(_CAMPOS) + 1))})",
+        tuple(registro[c] for c in _CAMPOS) + (correo,),
     )
 
 

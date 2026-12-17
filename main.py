@@ -784,7 +784,8 @@ async def firmar(
         # Guardar en el registro: solo datos de la firma y la huella del PDF firmado
         try:
             await run_in_threadpool(
-                registro.guardar, {**datos_firma, "codigo": codigo, "huella": _huella(pdf_firmado)}
+                registro.guardar, {**datos_firma, "codigo": codigo, "huella": _huella(pdf_firmado)},
+                firmante_registrado["correo"],
             )
         except Exception:
             # Sin registro, el QR apuntaría a un código inexistente: no se entrega
